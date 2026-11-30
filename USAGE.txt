@@ -4,6 +4,8 @@ Select LCSC Workbench next to Help in Altium's main menu.
 Press Ctrl+F to focus the search field.
 
 CAD preview
+  For multi-part components (U?A, U?B, ...), use the arrows in the Symbol
+  header to browse all symbol parts and click any drawing to enlarge it.
   Select 3D to load an interactive model. Drag to rotate and scroll to
   zoom. Parts in LCSC.IntLib use saved source PcbLib models. Other parts
   use the linked EasyEDA model when available.
@@ -20,10 +22,12 @@ Library project
   applied to LCSC.IntLib" before placing.
 
 Settings
-  Choose the output folder before importing the first part. The compiled
-  library path is shown in Settings. Workbench uses its included footprints
-  for supported chip resistors and MLCCs. A custom folder in Settings is
-  optional. Changes to footprints apply to future imports.
+  Choose the output folder during install or in Settings before importing
+  the first part. The compiled library path is shown in Settings with an
+  Open button to view it in Explorer. Switch between Dark and Light themes
+  under Panel theme. Workbench uses its included footprints for supported
+  chip resistors and MLCCs. A custom folder in Settings is optional.
+  Changes to footprints apply to future imports.
 
 Catalog
   Search by LCSC code, manufacturer part number, description, or
@@ -65,16 +69,21 @@ Library and placement
   Open a SchDoc in Altium for placement. Click the schematic to place
   the part or press Esc to exit.
 
-  Select the LCSC.IntLib tab to browse existing parts. These parts
-  have a Place button.
+  Select the ★ Favorites tab to browse starred parts. Use the ☆/★ button
+  in part details or the right-click menu to star/unstar parts.
+
+  Select the LCSC.IntLib tab to browse existing parts. These parts have
+  Place, Re-import, and Remove from Library actions, and show an Out of
+  stock indicator when a part is missing from the current in-stock catalog.
 
   Right-click a catalog part and select Show in Category to open its
-  category at the selected part. Existing parts show Place in the same menu.
+  category at the selected part. Existing parts show Place, Re-import, and
+  Remove from Library in the same menu.
 
-  Supported chip resistors and MLCCs are added as schematic symbols
-  linked to a shared PCB footprint. The bridge preserves existing
-  library parts and models. If a passive needs a standard footprint
-  and no match exists, Workbench reports it and stops the import.
+  Supported chip resistors and MLCCs (01005–2512) are added as schematic
+  symbols linked to a shared PCB footprint. Inductors, polarized capacitors,
+  arrays, and other passives import cleanly using EasyEDA footprints. The
+  bridge preserves existing library parts and models.
 
 Integration
   The panel uses Python for catalog queries and the Workbench host bridge

@@ -1,5 +1,4 @@
 import json
-import io
 import os
 import re
 import shutil
@@ -46,6 +45,13 @@ PART_SEARCH_TEXT = """
 """
 
 
+def _report(notify, text, percent=None):
+    try:
+        notify(text, percent)
+    except TypeError:
+        notify(text)
+
+
 def index_specifications(db, *, notify=None, total=0):
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='part_text_specs'").fetchone():
         return
@@ -54,7 +60,7 @@ def index_specifications(db, *, notify=None, total=0):
     if notify is None:
         db.execute(insert)
     else:
-        notify(f"Building text search index (0/{total:,} parts)…")
+        _report(notify, f"Building text search index (0/{total:,} parts)…", 80)
         indexed, previous = 0, 0
         while indexed < total:
             boundary = db.execute("SELECT rowid FROM parts WHERE rowid > ? ORDER BY rowid LIMIT 1 OFFSET 24999",
@@ -69,12 +75,13 @@ def index_specifications(db, *, notify=None, total=0):
             if rows <= 0:
                 raise ValueError("Not all catalog parts could be indexed.")
             indexed += rows
-            notify(f"Building text search index ({indexed:,}/{total:,} parts)…")
+            pct = round(80 + (indexed / max(1, total)) * 14, 1)
+            _report(notify, f"Building text search index ({indexed:,}/{total:,} parts)…", pct)
     db.execute("DROP TABLE IF EXISTS part_text")
 
 
 def magnitude(value):
-    value = str(value or "").strip().replace(" ", "").replace(",", ".").replace("µ", "u").replace("μ", "u")
+    value = str(value or "").split("@", 1)[0].strip().replace(" ", "").replace(",", ".").replace("µ", "u").replace("μ", "u")
     inline = re.fullmatch(r"(\d+)([RrKkMm])(\d+)", value)
     if inline:
         whole, prefix, fraction = inline.groups()
@@ -90,6 +97,36 @@ def magnitude(value):
 def tolerance(value):
     match = re.fullmatch(r"(?:±|\+/-)?\s*(\d+(?:[.,]\d+)?)\s*%?", str(value or "").strip())
     return float(match[1].replace(",", ".")) if match else None
+
+
+def unit_price(raw):
+    if not raw:
+        return None
+    try:
+        tiers = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(tiers, list):
+        return None
+    parsed = []
+    for item in tiers:
+        if isinstance(item, dict) and "price" in item:
+            qty = item.get("qFrom", item.get("startNumber", 0))
+            price = item.get("price")
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            qty, price = item[0], item[1]
+        else:
+            continue
+        try:
+            qty_val, price_val = float(qty or 0), float(price)
+        except (ValueError, TypeError):
+            continue
+        if price_val > 0:
+            parsed.append((qty_val, price_val))
+    if not parsed:
+        return None
+    parsed.sort(key=lambda pair: pair[0])
+    return parsed[0][1]
 
 
 def download(url, *, payload=None, limit=8_000_000):
@@ -128,15 +165,16 @@ def refresh(database, notify=lambda _message: None, source=None, *, approved_ver
             db.create_function("family_name", 1, lambda key: FAMILIES.get(key, key or "Diğer"), deterministic=True)
             db.create_function("magnitude", 1, magnitude, deterministic=True)
             db.create_function("tolerance_number", 1, tolerance, deterministic=True)
-            notify("Importing in-stock parts…")
+            db.create_function("unit_price", 1, unit_price, deterministic=True)
+            _report(notify, "Importing in-stock parts…", 76)
             db.executescript("""
                 PRAGMA main.journal_mode=OFF;
                 PRAGMA main.synchronous=OFF;
                 CREATE TABLE parts (
                     code TEXT PRIMARY KEY, family TEXT, subcategory TEXT, mpn TEXT, package TEXT,
                     maker TEXT, part_class TEXT, display_value TEXT, si_value REAL, display_tolerance TEXT,
-                    tolerance REAL, stock INTEGER, price TEXT, description TEXT, attributes TEXT, fetched_at INTEGER,
-                    image TEXT
+                    tolerance REAL, stock INTEGER, price TEXT, unit_price REAL, description TEXT, attributes TEXT,
+                    fetched_at INTEGER, image TEXT
                 );
                 WITH source AS (
                     SELECT j.*, family_name(j.category) AS family, l.image,
@@ -153,17 +191,19 @@ def refresh(database, notify=lambda _message: None, source=None, *, approved_ver
                     FROM source
                 )
                 INSERT INTO parts(rowid, code, family, subcategory, mpn, package, maker, part_class,
-                    display_value, si_value, display_tolerance, tolerance, stock, price, description, attributes, fetched_at, image)
+                    display_value, si_value, display_tolerance, tolerance, stock, price, unit_price,
+                    description, attributes, fetched_at, image)
                 SELECT lcsc, 'C' || lcsc, family, subcategory, mfr, package, manufacturer,
                     CASE WHEN library_type IN ('base','basic') THEN 'Basic'
                          WHEN preferred=1 THEN 'Preferred' ELSE 'Extended' END,
                     part_value, magnitude(part_value), tol, tolerance_number(tol),
-                    stock, price, description, specs, fetched_at, COALESCE(image, '')
+                    stock, price, unit_price(price), description, specs, fetched_at, COALESCE(image, '')
                 FROM converted;
                 CREATE INDEX parts_stock ON parts(stock DESC);
                 CREATE INDEX parts_category ON parts(family, subcategory, stock DESC);
                 CREATE INDEX parts_family_stock ON parts(family, stock DESC);
                 CREATE INDEX parts_value ON parts(si_value);
+                CREATE INDEX parts_price ON parts(unit_price);
                 CREATE TABLE groups AS SELECT family, subcategory, count(*) AS total
                     FROM parts GROUP BY family, subcategory;
                 CREATE TABLE datasheets (lcsc INTEGER PRIMARY KEY, url TEXT NOT NULL);
@@ -177,21 +217,21 @@ def refresh(database, notify=lambda _message: None, source=None, *, approved_ver
             if not count:
                 raise ValueError("The JLCParts archive contains no in-stock parts.")
             index_specifications(db, notify=notify, total=count)
-            notify("Building parameter search index…")
+            _report(notify, "Building parameter search index…", 95)
             db.executescript("""
                 CREATE TABLE param_keys AS
                     SELECT p.family, p.subcategory, j.key FROM parts p, json_each(p.attributes) j
                     WHERE j.type IN ('text','real','integer') AND j.value != ''
                     GROUP BY p.family, p.subcategory, j.key;
             """)
-            notify("Building catalog filter indexes…")
+            _report(notify, "Building catalog filter indexes…", 97)
             db.executescript(FILTER_INDEXES)
             db.execute("ANALYZE main")
             db.commit()
-            notify("Checking catalog integrity…")
+            _report(notify, "Checking catalog integrity…", 99)
             if db.execute("PRAGMA main.quick_check").fetchone()[0] != "ok":
                 raise ValueError("The new catalog failed SQLite validation.")
-        notify("Opening the verified catalog…")
+        _report(notify, "Opening the verified catalog…", 100)
         publish_catalog(staged, database, notify)
     return count
 
@@ -236,6 +276,18 @@ def upgrade_search(database):
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 index_specifications(db)
+
+
+def upgrade_price(database):
+    with closing(sqlite3.connect(database, timeout=30)) as db:
+        cols = {row[1] for row in db.execute("PRAGMA table_info(parts)")}
+        if not cols or "unit_price" in cols:
+            return
+        db.create_function("unit_price", 1, unit_price, deterministic=True)
+        with db:
+            db.execute("ALTER TABLE parts ADD COLUMN unit_price REAL")
+            db.execute("UPDATE parts SET unit_price = unit_price(price) WHERE price <> ''")
+            db.execute("CREATE INDEX IF NOT EXISTS parts_price ON parts(unit_price)")
 
 
 def _facet_column(db, key, family):
@@ -314,17 +366,20 @@ def _conditions(db, *, query="", family="", subgroup="", value="", max_tolerance
     return " WHERE " + " AND ".join(clauses), args
 
 
-def search(database, *, page=0, sort=("stock", True), installed=(), focus_code="", **filters):
+def search(database, *, page=0, sort=("stock", True), installed=(), focus_code="", on_connect=None, **filters):
     sort_key, reverse = sort
     direction = "DESC" if reverse else "ASC"
     order = {
         "code": "CAST(substr(p.code, 2) AS INTEGER)", "display_value": "p.si_value", "package": "p.package",
         "part_class": "p.part_class", "stock": "p.stock", "mpn": "p.mpn COLLATE NOCASE",
+        "unit_price": "COALESCE(p.unit_price, 1e18)",
         "installed": "p.code IN (SELECT value FROM json_each(?))",
     }[sort_key]
     extra = [json.dumps(list(installed))] if sort_key == "installed" else []
     ordering = f"{order} {direction}, p.rowid"
     with closing(sqlite3.connect(database)) as db:
+        if on_connect is not None:
+            on_connect(db)
         db.row_factory = sqlite3.Row
         where, args = _conditions(db, **filters)
         total = db.execute("SELECT count(*) FROM parts p" + where, args).fetchone()[0]
@@ -478,15 +533,3 @@ def product_media(code, filename="", archived=""):
 
 def photos(code, filename=""):
     return product_media(code, filename)["urls"]
-
-
-def photo_preview(url):
-    from PIL import Image
-
-    with Image.open(io.BytesIO(download(url, limit=4_000_000))) as image:
-        if image.width * image.height > 12_000_000:
-            raise ValueError("The product image is larger than expected.")
-        image.thumbnail((218, 126))
-        buffer = io.BytesIO()
-        image.convert("RGB").save(buffer, format="PNG")
-    return buffer.getvalue()

@@ -1,70 +1,102 @@
 # LCSC Workbench for Altium Designer
 
-LCSC Workbench is a dockable Altium Designer panel that helps you find JLCPCB assembly parts and use them in a local Altium library. The v0.1.14 beta was tested with Altium Designer 26.2.0.7 on Windows.
+LCSC Workbench is a **free, non-commercial, unofficial open-source** dockable panel for Altium Designer that lets you search the JLCParts / LCSC catalog, inspect specs and 2D/3D previews, and import & place components directly into a local Altium Integrated Library (`LCSC.IntLib`).
 
-## What works
+> **Disclaimer:** This is an independent, non-profit community project. It is **not affiliated with, sponsored by, or endorsed by** Altium Limited, JLCPCB, LCSC, or EasyEDA. All product names and trademarks belong to their respective owners. Release archives contain **no** Altium SDK DLLs, license files, or vendor libraries.
 
-- Browse a paginated JLCParts stock catalog and search by LCSC code, manufacturer part number, description, and product specifications.
-- Filter by category, package, manufacturer, and electrical specifications. Numeric ranges normalize units such as 0.1 W and 100 mW. **Basic only** limits results to JLCPCB Basic parts. Workbench remembers filters by category.
-- Check live inventory and price tiers, browse product photos, and open available datasheets. The CAD preview shows EasyEDA 2D drawings and offers an interactive 3D view when a model is available. Added parts use the saved local model in the 3D view.
-- Right-click a catalog part and choose **Show in Category** to open its page with the part selected. Use the same menu for **Add to Library**, **Add to Library and Place**, or **Place**.
-- Edit one local library project with **Edit Library → Save → Place**. Workbench builds and applies the integrated library in the background. Supported chip resistors and MLCCs reuse bundled footprints and nominal STEP models.
+Tested on Windows with **Altium Designer 26.2** and **Altium Designer Agile 26.8**, and with **[ref42/npnp](https://github.com/ref42/npnp/releases) 1.2.x and 3.1.x**.
 
-## Install
+## Features
 
-You need Windows, Altium Designer 26.2, Python 3.13 or later with SQLite FTS5, and the Microsoft Edge WebView2 Runtime. Library import and placement also require Node.js 20 or later with npm and the Windows build of the separately distributed [Ref42 npnp CLI](https://github.com/ref42/npnp/releases). The library workflow was tested with npnp 1.2.0.
+- **Fast local catalog search & sorting:** Paginated JLCParts in-stock catalog with SQLite FTS5 trigram search across LCSC codes, MPNs, descriptions, and product specifications. Displays unit prices and supports sorting by **Stock ↓**, **Price ↑**, **LCSC ↑**, **MPN ↑**, **Package ↑**, and **Value ↑**, with automatic cancellation of superseded queries and `↑`/`↓` keyboard navigation.
+- **Unit-aware parametric filtering & ★ Favorites:** Filter by category, package, manufacturer, and electrical specs with automatic unit normalization (`0.1 W` = `100 mW`, `10k` = `10000 Ω`, `10uH @ 100kHz`). Includes **Basic only**, per-category saved filters, and a dedicated **★ Favorites** tab for frequently used parts.
+- **Live stock, pricing, photos & 2D/3D CAD previews:** Live JLCPCB stock/price tiers, one-click LCSC code **Copy**, product photos, datasheets, multi-part EasyEDA 2D symbol drawings (`Part A / B / C` switcher), and interactive full-color 3D preview (Three.js PBR + `RoomEnvironment` + warm OCCT WASM STEP & EasyEDA OBJ).
+- **One-click library management & placement:** Use **Add to Library**, **Add to Library and Place**, **Place**, **Re-import** (fresh EasyEDA refresh), **Remove from Library**, or **Show in Category**. Installed parts that go out of stock in the catalog snapshot are highlighted in the **LCSC.IntLib** tab.
+- **Safe local library editing & visible folder:** Choose a visible library output folder during install (default: `%USERPROFILE%\LCSC-Workbench-Library`) and open it anytime via **Settings → Open**. Click **Edit Library** to edit `LCSC.SchLib` or `LCSC.PcbLib` and save — Workbench compiles and swaps `LCSC.IntLib` atomically in the background with automatic rollback, font-table merging, and revision pruning. Supported 8-size chip resistors and MLCCs (`01005`–`2512`) reuse bundled reflow footprints and nominal STEP bodies; inductors, polarized capacitors, arrays, and other passives import cleanly using EasyEDA footprints.
+- **Light & Dark themes + clear refresh progress:** Switch between **Dark** and **Light** themes in **Settings**. First launch highlights **Download Full Catalog**, shows a real-time progress bar (MB/s & percentage) during refresh, and displays when the catalog was last updated (`Updated 3 days ago`).
 
-1. Download and extract the beta ZIP. The companion `.sha256` file records the archive checksum.
-2. Open PowerShell in the extracted folder and run `.\Install.ps1` for a read-only preflight. For a custom Altium installation or multiple profiles, supply `-AltiumExe` or `-ExtensionsDir`.
-3. Close Altium and run the appropriate command under the Windows account that runs Altium. If Windows denies writes to ProgramData, open PowerShell as administrator under that account.
+## Quick Install (Recommended)
 
-   Catalog and previews
+1. Download and extract the release ZIP from [Releases](https://github.com/ufuksimsek/lcsc-workbench/releases).
+2. Close Altium Designer and **double-click `Install.cmd`**.
+   - Bypasses Windows PowerShell execution policy automatically.
+   - Auto-detects your Altium Designer installation and profile (`AD26`, `ADAgile`, etc.) and verifies required .NET 8 / WebView2 SDK assemblies.
+   - Lets you choose a visible library output folder (default: `C:\Users\<you>\LCSC-Workbench-Library`) instead of hiding `LCSC.IntLib` inside `AppData`.
+   - Detects existing Python 3.13+, Node.js 20+, and `npnp.exe` — and can optionally download & install any missing tools into your user folder (with SHA256 verification for Node.js 22 LTS and pinned `npnp v3.1.0`, no administrator privileges required).
+   - Supports safe in-place upgrades when an older version is already installed.
+3. Start Altium Designer and click **LCSC Workbench** next to **Help** (or open it from **Panels**).
 
-   ```powershell
-   .\Install.ps1 -Install
-   ```
+To uninstall at any time, close Altium and double-click **`Uninstall.cmd`** (your catalog and libraries are preserved).
 
-   Catalog, library import, and placement
+### Command-Line Install (PowerShell)
 
-   ```powershell
-   .\Install.ps1 -Install -NpnpPath 'C:\Tools\npnp.exe'
-   ```
-
-   The installer downloads locked npm dependencies for library integration. Workbench uses its included footprints by default.
-
-4. Start Altium. Choose **LCSC Workbench** next to **Help** or from **Panels** after opening the panel once.
-
-A fresh workspace opens with a three-part sample catalog with illustrative stock counts. Search for **C25804**, **C2040**, or **C655266**. Choose **Refresh catalog** to review the download size and available space, then confirm to download the full catalog and build the local search indexes. Inventory and CAD previews depend on the upstream services and item availability.
-
-## Test library import and editing
-
-1. Open a scratch `SchDoc` and search the sample catalog for **C25804**, a 10 kΩ 0603 resistor.
-2. Choose **Add to Library and Place**. Click the schematic to place it, or press **Esc** to exit. Try a second part and confirm both appear in the **LCSC.IntLib** tab.
-3. Select **Edit Library**. Edit a symbol in `LCSC.SchLib` or a footprint in `LCSC.PcbLib`, then save the file. Return to a `SchDoc` and choose **Place** from Workbench. Workbench waits for pending saved changes before it starts placement.
-4. To test re-import compatibility, save `LCSC.SchLib` in Altium and add another part. If the source editor tabs are open, save and close them before adding a part.
-
-Use Altium’s **Update From PCB Libraries** workflow to apply geometry changes to footprints already placed on a board. [Altium guide](https://www.altium.com/documentation/altium-designer/pcb/placing-components/updating-footprints-libraries)
-
-## Settings, upgrade, and uninstall
-
-Use **Settings** to select the library output folder before the first import. Workbench displays the compiled file path and lets you optionally choose a custom folder for standard footprints.
-
-For an upgrade, close Altium, uninstall the existing extension, and install the new ZIP using the same data folder. Supply the same `-DataRoot` if you use a custom workspace. The uninstall command removes the launcher and extension registration and retains the catalog and library files.
+For scripted or custom installations:
 
 ```powershell
-.\Install.ps1 -Uninstall
+# Read-only preflight check
+.\Install.cmd -Preflight
+
+# Print a copy-pasteable diagnostics report for bug reports
+.\Install.cmd -Doctor
+
+# Automatic install including missing user-scope Python 3.13 / Node.js 22 / npnp
+.\Install.cmd -Install -Bootstrap
+
+# Install with an existing npnp.exe
+.\Install.cmd -Install -NpnpPath 'C:\Tools\npnp.exe'
+
+# Upgrade an existing installation in place (keeps catalog and libraries)
+.\Install.cmd -Upgrade
+
+# Catalog & previews only (no Node.js / npnp required)
+.\Install.cmd -Install -CatalogOnly
+
+# Try on an untested Altium Designer version
+.\Install.cmd -Install -AllowUntestedAltium
 ```
 
-## Build from source
+Additional flags: `-AltiumExe`, `-ExtensionsDir`, `-PythonExe`, `-NodeExe`, `-LibraryDir`, `-FootprintsPath`, `-DataRoot`.
 
-Use the .NET 8 SDK, Python 3.13 or later, Node.js 20 or later with npm, and an Altium Designer 26.2 installation with the referenced assemblies.
+## Getting Started
+
+1. A fresh workspace opens with a 3-part sample catalog (**C25804**, **C2040**, **C655266**) and displays a **Download Full Catalog** banner at the top.
+2. Click **Download Full Catalog** (or **↻**) to check the download size and available disk space, then confirm to download the full JLCParts catalog with a live progress bar and build local search indexes.
+3. Open any `SchDoc`, select **C25804** (10 kΩ 0603 resistor), and click **Add to Library and Place**.
+4. Star frequently used parts to access them anytime in **★ Favorites**, or use **LCSC.IntLib** to **Place**, **Re-import**, or **Remove from Library**.
+5. Click **Edit Library** to customize symbols in `LCSC.SchLib` or footprints in `LCSC.PcbLib`, save, and use **Place** — Workbench compiles and applies your changes automatically.
+
+Use Altium's **Update From PCB Libraries** workflow to push footprint geometry edits to boards that already contain placed components ([Altium guide](https://www.altium.com/documentation/altium-designer/pcb/placing-components/updating-footprints-libraries)).
+
+## Tested Altium Versions
+
+| Altium Designer Version | Platform | Status | Notes |
+|---|---|---|---|
+| **26.2.0.7** | .NET 8 + WebView2 | Verified | Primary development target |
+| **Agile 26.8.1.50** | .NET 8 + WebView2 | Verified | Auto-detected profile & `DM_Compile` handling |
+| **Other 26.x** | .NET 8 + WebView2 | Experimental | Supported by installer; feedback welcome |
+| **25.x and older** | .NET Framework | Unsupported | Incompatible SDK runtime; blocked at preflight |
+
+## Build From Source & Contribute
+
+Contributions, bug reports, and testing on additional Altium Designer versions are very welcome! See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the full architecture, dev workflow (`Dev-Deploy.ps1`), and PR guidelines.
 
 ```powershell
-.\Build-Package.ps1 -OutputDirectory .\artifacts
+# Run tests (no Altium installation required)
+python -m unittest discover -s tests\python -v
+npm ci --prefix integration\Library\StandardPassives --ignore-scripts
+node --test tests\node\*.test.cjs
+
+# Build a distributable release ZIP
+powershell -ExecutionPolicy Bypass -File .\Build-Package.ps1 -OutputDirectory .\artifacts
 ```
 
-## Support and license
+## Troubleshooting & Support
 
-For support or feedback, share your Altium version, Workbench version, LCSC part code, and exact error message. Contact options are also available under **Settings → Support & Feedback**. [Contact Ufuk Şimşek](mailto:ufuuksimsek@gmail.com) · [LinkedIn](https://www.linkedin.com/in/ufuk-simsek/)
+- Backend error logs: `%LOCALAPPDATA%\LCSCWorkbench\Beta\backend.log`
+- Library worker logs: `%LOCALAPPDATA%\LCSCWorkbench\Beta\integration\ipc\intlib-queue\updates.log`
 
-Original Workbench code and the installer are available under the [MIT License](LICENSE). Dependencies retain their respective licenses. See [Third-party notices](THIRD-PARTY.md) and the [Usage guide](USAGE.txt).
+Please open a [GitHub Issue](https://github.com/ufuksimsek/lcsc-workbench/issues) with your Altium version, Workbench version, `npnp` version, LCSC part code, and the relevant log excerpt. Contact options are also available in **Settings → Support & Feedback**. [Contact Ufuk Şimşek](mailto:ufuuksimsek@gmail.com) · [LinkedIn](https://www.linkedin.com/in/ufuk-simsek/)
+
+## License
+
+Original Workbench code and installer scripts are free, open-source software licensed under the [MIT License](LICENSE), provided **"as is"** without warranty of any kind. This project is developed and distributed on a non-commercial, community basis. Third-party tools and dependencies retain their own licenses — see [THIRD-PARTY.md](THIRD-PARTY.md) and [USAGE.txt](USAGE.txt).

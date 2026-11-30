@@ -15,7 +15,48 @@ const partMenu = $("part-menu");
 const detail = $("detail");
 const splitter = $("detail-splitter");
 const widthKey = "workbench.detailWidth";
+const themeKey = "workbench.theme";
+const favoritesKey = "workbench.favorites.v1";
 const categoryFiltersKey = "workbench.categoryFilters.v1";
+const favorites = new Set();
+
+function saveFavorites() {
+    try { localStorage.setItem(favoritesKey, JSON.stringify([...favorites])); } catch {}
+}
+try {
+    const savedFavs = JSON.parse(localStorage.getItem(favoritesKey) || "[]");
+    if (Array.isArray(savedFavs)) {
+        for (const code of savedFavs) if (typeof code === "string") favorites.add(code.toUpperCase());
+    }
+} catch {}
+
+function toggleFavorite(code) {
+    const upper = code.toUpperCase();
+    if (favorites.has(upper)) favorites.delete(upper);
+    else favorites.add(upper);
+    saveFavorites();
+    const row = result.querySelector(`[data-code="${upper}"] .mpn`);
+    if (row) {
+        const part = rows.find(item => item.code === upper);
+        const label = part?.mpn || upper;
+        row.textContent = favorites.has(upper) ? `★ ${label}` : label;
+    }
+    if (onlyFavorites) search(page);
+    return favorites.has(upper);
+}
+
+function applyTheme(theme) {
+    const mode = theme === "light" ? "light" : "dark";
+    document.documentElement.dataset.theme = mode;
+    const select = $("theme-select");
+    if (select) select.value = mode;
+    try { localStorage.setItem(themeKey, mode); } catch {}
+}
+try {
+    applyTheme(localStorage.getItem(themeKey) || "dark");
+} catch {
+    applyTheme("dark");
+}
 const categoryStates = new Map();
 const dialog = $("filter");
 const refreshDialog = $("refresh-confirm");
@@ -36,6 +77,7 @@ let library = {};
 let libraryAvailable = false;
 let rangeUnits = {};
 let onlyInstalled = false;
+let onlyFavorites = false;
 let active = null;
 let criteria = emptyFilters();
 let lastFamily = "";
@@ -63,7 +105,7 @@ function emptyFilters() {
 }
 
 function saveCategoryFilters() {
-    if (onlyInstalled) return;
+    if (onlyInstalled || onlyFavorites) return;
     temporaryCategoryView = false;
     const family = $("family").value;
     const subgroup = $("subgroup").value;
@@ -131,7 +173,7 @@ bridge?.addEventListener("message", ({ data }) => {
     const request = pending.get(data.id);
     if (!request) return;
     if ("progress" in data) {
-        request.progress?.(data.progress);
+        request.progress?.(data.progress, data.percent);
         return;
     }
     pending.delete(data.id);
@@ -151,6 +193,18 @@ function option(value, title = value) {
     return opt;
 }
 
+function formatRefreshAge(epochSeconds) {
+    if (typeof epochSeconds !== "number" || !Number.isFinite(epochSeconds)) return "";
+    const diffMs = Math.max(0, Date.now() - epochSeconds * 1000);
+    const minutes = Math.floor(diffMs / 60_000);
+    if (minutes < 1) return "just now";
+    if (minutes < 60) return `${minutes} min ago`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return hours === 1 ? "1 hour ago" : `${hours} hours ago`;
+    const days = Math.floor(hours / 24);
+    return days === 1 ? "yesterday" : `${days} days ago`;
+}
+
 async function boot() {
     const summary = await rpc("summary");
     library = summary.installed;
@@ -158,7 +212,24 @@ async function boot() {
     $("installed").disabled = !libraryAvailable;
     $("installed").title = summary.libraryError || "";
     rangeUnits = summary.rangeUnits || {};
-    $("snapshot").textContent = summary.sample ? `Sample catalog · ${format.format(summary.total)} parts` : summary.ready ? `${format.format(summary.total)} in stock · ${summary.date}` : "Catalog not downloaded";
+    const snapshotEl = $("snapshot");
+    if (summary.sample) {
+        snapshotEl.textContent = `Sample catalog · ${format.format(summary.total)} parts`;
+        snapshotEl.title = "Sample catalog. Download the full catalog to search all in-stock parts.";
+        $("refresh").title = "Refresh catalog (sample catalog active)";
+    } else if (summary.ready) {
+        const age = formatRefreshAge(summary.refreshedAt);
+        const exact = summary.refreshedAt ? new Date(summary.refreshedAt * 1000).toLocaleString() : summary.date;
+        snapshotEl.textContent = age
+            ? `${format.format(summary.total)} in stock · Updated ${age}`
+            : `${format.format(summary.total)} in stock · ${summary.date}`;
+        snapshotEl.title = `Last refreshed: ${exact} (JLCParts snapshot: ${summary.date})`;
+        $("refresh").title = `Refresh catalog · Last refreshed ${age || summary.date} (${exact})`;
+    } else {
+        snapshotEl.textContent = "Catalog not downloaded";
+        snapshotEl.title = "";
+        $("refresh").title = "Refresh catalog";
+    }
     familyGroups.clear();
     for (const [family, subgroup, count] of summary.groups) {
         if (!familyGroups.has(family)) familyGroups.set(family, []);
@@ -173,8 +244,19 @@ async function boot() {
     restoreCategoryFilters();
     loadRecommendations();
     renderChips();
-    if (summary.sample) setStatus("Sample catalog. Stock counts are examples. Select Refresh catalog for the full catalog.");
-    else if (!summary.ready) setStatus("Select Refresh catalog to download the initial catalog.");
+    const banner = $("catalog-banner");
+    const bannerText = $("catalog-banner-text");
+    if (summary.sample || !summary.ready) {
+        bannerText.replaceChildren(
+            make("strong", summary.sample ? "Sample catalog active (3 parts only). " : "Catalog not downloaded yet. "),
+            document.createTextNode("Click Download Full Catalog (or ↻) to fetch all in-stock JLCParts components and enable full search.")
+        );
+        banner.hidden = false;
+    } else {
+        banner.hidden = true;
+    }
+    if (summary.sample) setStatus("Sample catalog. Stock counts are examples. Select Download Full Catalog for the full catalog.");
+    else if (!summary.ready) setStatus("Select Download Full Catalog to download the initial catalog.");
     else if (summary.libraryError) setStatus(summary.libraryError);
     await search();
 }
@@ -192,15 +274,17 @@ function subgroups(previous = "") {
 
 function filters(forFacet = false) {
     const sort = $("sort").value;
+    const hideCatalogFilters = onlyInstalled || onlyFavorites;
     return {
-        query: $("query").value.trim(), onlyInstalled,
-        family: onlyInstalled ? "" : $("family").value,
-        subgroup: onlyInstalled ? "" : $("subgroup").value,
-        value: onlyInstalled ? "" : forFacet ? $("value").value.trim() : criteria.value,
-        max_tolerance: onlyInstalled ? "" : forFacet ? $("tolerance").value.trim() : criteria.max_tolerance,
-        selected: onlyInstalled ? {} : forFacet ? edit : criteria.selected,
-        ranges: onlyInstalled ? {} : forFacet ? editRanges : criteria.ranges,
-        basicOnly: !onlyInstalled && $("basic-only").checked,
+        query: $("query").value.trim(), onlyInstalled, onlyFavorites,
+        favoriteCodes: onlyFavorites ? [...favorites] : undefined,
+        family: hideCatalogFilters ? "" : $("family").value,
+        subgroup: hideCatalogFilters ? "" : $("subgroup").value,
+        value: hideCatalogFilters ? "" : forFacet ? $("value").value.trim() : criteria.value,
+        max_tolerance: hideCatalogFilters ? "" : forFacet ? $("tolerance").value.trim() : criteria.max_tolerance,
+        selected: hideCatalogFilters ? {} : forFacet ? edit : criteria.selected,
+        ranges: hideCatalogFilters ? {} : forFacet ? editRanges : criteria.ranges,
+        basicOnly: !hideCatalogFilters && $("basic-only").checked,
         sort, descending: sort === "stock"
     };
 }
@@ -221,7 +305,7 @@ async function search(target = 0, focusCode = "") {
     try {
         const request = { ...filters(), page: target, focusCode };
         let found = await rpc("search", request);
-        if (id !== searchId) return;
+        if (id !== searchId || found?.cancelled) return;
         const filtered = request.query || request.basicOnly || request.value || request.max_tolerance ||
             Object.keys(request.selected).length || Object.keys(request.ranges).length;
         if (focusCode && filtered && !found.rows.some(part => part.code === focusCode)) {
@@ -280,13 +364,25 @@ function renderRows() {
         row.type = "button";
         row.setAttribute("aria-expanded", "false");
         row.dataset.code = part.code;
-        const title = make("span", part.mpn || part.code, "mpn");
-        title.title = title.textContent;
-        const stock = part.stock === null ? "—" : format.format(part.stock);
-        row.append(title, make("span", stock, "stock"),
-            make("span", [part.code, part.display_value, part.package, part.part_class].filter(Boolean).join(" · "), "meta"),
+        const baseTitle = part.mpn || part.code;
+        const title = make("span", favorites.has(part.code) ? `★ ${baseTitle}` : baseTitle, "mpn");
+        title.title = baseTitle;
+        const stockText = part.stock === null ? "—" : part.stock === 0 ? "Out of stock" : format.format(part.stock);
+        const stockClass = part.stock === 0 ? "stock out-of-stock" : "stock";
+        const unitPrice = typeof part.unit_price === "number" && part.unit_price > 0 ? money.format(part.unit_price) : "";
+        row.append(title, make("span", stockText, stockClass),
+            make("span", [part.code, part.display_value, part.package, unitPrice, part.part_class].filter(Boolean).join(" · "), "meta"),
             make("span", part.code in library ? "In library" : "", "library-mark"));
         row.addEventListener("click", () => selectPart(part, row));
+        row.addEventListener("keydown", event => {
+            if (event.key === "ArrowDown" && row.nextElementSibling?.classList.contains("part")) {
+                event.preventDefault();
+                row.nextElementSibling.focus();
+            } else if (event.key === "ArrowUp" && row.previousElementSibling?.classList.contains("part")) {
+                event.preventDefault();
+                row.previousElementSibling.focus();
+            }
+        });
         if (!onlyInstalled) {
             row.setAttribute("aria-haspopup", "menu");
             row.addEventListener("contextmenu", event => {
@@ -327,6 +423,7 @@ function openPartMenu(part, row, x, y) {
         restoreScopeFilters();
         changeCategory(part.code);
     }, !familyGroups.has(part.family)]];
+    actions.push([favorites.has(part.code) ? "Remove from Favorites" : "Add to Favorites", () => toggleFavorite(part.code), false]);
     for (const [label, operation] of partOperations(part)) {
         actions.push([label, () => changePart(part, operation), working || !libraryAvailable]);
     }
@@ -481,14 +578,40 @@ function selectPart(part, row) {
     positionDetail();
     const heading = make("div", "", "detail-head");
     const title = make("div");
-    title.append(make("h2", part.code), make("p", part.maker || part.mpn || "", "note"));
+    const codeRow = make("div", "", "code-row");
+    const copyCode = make("button", "Copy", "copy-code");
+    copyCode.type = "button";
+    copyCode.title = `Copy ${part.code}`;
+    copyCode.onclick = () => {
+        navigator.clipboard?.writeText(part.code).then(() => {
+            copyCode.textContent = "Copied";
+            setTimeout(() => { copyCode.textContent = "Copy"; }, 1200);
+        }).catch(() => {});
+    };
+    const favButton = make("button", favorites.has(part.code) ? "★" : "☆", favorites.has(part.code) ? "fav-toggle active" : "fav-toggle");
+    favButton.type = "button";
+    favButton.title = favorites.has(part.code) ? "Remove from Favorites" : "Add to Favorites";
+    favButton.onclick = () => {
+        const isFav = toggleFavorite(part.code);
+        favButton.textContent = isFav ? "★" : "☆";
+        favButton.classList.toggle("active", isFav);
+        favButton.title = isFav ? "Remove from Favorites" : "Add to Favorites";
+    };
+    codeRow.append(make("h2", part.code), copyCode, favButton);
+    title.append(codeRow, make("p", part.maker || part.mpn || "", "note"));
     const actions = make("div", "", "part-actions");
     renderPartActions(actions, part);
     heading.append(title, actions);
     const overview = make("dl", "", "info-grid");
-    const items = [["MPN", part.mpn], ["Package", part.package], ["JLCPCB class", part.part_class],
-        ["Category", part.subcategory], ["PCB model", existing?.models?.join(", ")], ["Description", part.description]];
-    for (const [label, value] of items) if (value) overview.append(make("dt", label), make("dd", value));
+    const renderOverview = () => {
+        overview.replaceChildren();
+        const currentExisting = library[part.code];
+        const items = [["MPN", part.mpn], ["Package", part.package], ["JLCPCB class", part.part_class],
+            ["Category", part.subcategory], ["PCB model", currentExisting?.models?.join(", ")], ["Description", part.description]];
+        for (const [label, value] of items) if (value) overview.append(make("dt", label), make("dd", value));
+    };
+    selected.refreshOverview = renderOverview;
+    renderOverview();
     const live = make("div", "Checking live JLCPCB stock…", "live");
     const link = make("a", "LCSC product page", "note");
     link.href = `https://www.lcsc.com/product-detail/${part.code}.html`;
@@ -525,9 +648,51 @@ function selectPart(part, row) {
     }).catch(() => {});
 }
 
+let cadSymbols = [];
+let cadSymbolIndex = 0;
+
+function symbolPartLabel(index) {
+    return String.fromCharCode(65 + (index % 26)) + (index >= 26 ? String(Math.floor(index / 26)) : "");
+}
+
+function renderCadSymbol(code) {
+    const nav = $("cad-symbol-nav");
+    const caption = $("cad-symbol-caption");
+    if (cadSymbols.length > 1) {
+        const partLetter = symbolPartLabel(cadSymbolIndex);
+        caption.textContent = `Symbol · ${cadSymbols.length} parts`;
+        $("cad-symbol-part").textContent = `${partLetter} (${cadSymbolIndex + 1}/${cadSymbols.length})`;
+        $("cad-symbol-prev").disabled = cadSymbolIndex === 0;
+        $("cad-symbol-next").disabled = cadSymbolIndex >= cadSymbols.length - 1;
+        nav.hidden = false;
+        setDrawing("cad-symbol", cadSymbols[cadSymbolIndex], `${code} · Symbol Part ${partLetter}`);
+    } else {
+        caption.textContent = "Symbol";
+        nav.hidden = true;
+        setDrawing("cad-symbol", cadSymbols[0] || null, `${code} · Symbol`);
+    }
+}
+
+$("cad-symbol-prev").onclick = () => {
+    if (cadSymbolIndex > 0 && active) {
+        cadSymbolIndex--;
+        renderCadSymbol(active.part.code);
+    }
+};
+$("cad-symbol-next").onclick = () => {
+    if (cadSymbolIndex + 1 < cadSymbols.length && active) {
+        cadSymbolIndex++;
+        renderCadSymbol(active.part.code);
+    }
+};
+
 function closeCad() {
     stopCadModel();
     setCadMode(false);
+    cadSymbols = [];
+    cadSymbolIndex = 0;
+    $("cad-symbol-caption").textContent = "Symbol";
+    $("cad-symbol-nav").hidden = true;
     if (cadZoom.open) cadZoom.close();
     cadPanel.hidden = true;
     $("datasheet").hidden = true;
@@ -569,7 +734,9 @@ function showCad(selected) {
     setDrawing("cad-footprint", null, "", "Loading…");
     rpc("photos", { code, kind: "cad" }).then(data => {
         if (active !== selected || cadPanel.hidden) return;
-        setDrawing("cad-symbol", data.symbol, `${code} · Symbol`);
+        cadSymbols = Array.isArray(data.symbols) && data.symbols.length ? data.symbols : (data.symbol ? [data.symbol] : []);
+        cadSymbolIndex = 0;
+        renderCadSymbol(code);
         setDrawing("cad-footprint", data.footprint, `${code} · Footprint`);
     }).catch(() => {
         if (active !== selected || cadPanel.hidden) return;
@@ -637,6 +804,9 @@ function showPhotos(gallery, part, urls) {
     anchor.rel = "noopener";
     const photo = make("img");
     photo.alt = `${part.mpn || part.code} product photo`;
+    photo.onerror = () => {
+        photo.alt = "Product image unavailable";
+    };
     anchor.append(photo);
     const nav = make("div", "", "actions note");
     const previous = make("button", "‹", "icon"), next = make("button", "›", "icon");
@@ -658,13 +828,13 @@ function showPhotos(gallery, part, urls) {
 
 function partOperations(part) {
     return part.code in library
-        ? [["Place", "place"]]
+        ? [["Place", "place"], ["Re-import", "reimport"], ["Remove from Library", "remove"]]
         : [["Add to Library", "add"], ["Add to Library and Place", "addAndPlace"]];
 }
 
 function renderPartActions(container, part) {
     container.replaceChildren(...partOperations(part).map(([label, operation]) => {
-        const button = make("button", label, operation === "add" ? "" : "primary");
+        const button = make("button", label, operation === "place" || operation === "addAndPlace" ? "primary" : "");
         button.type = "button";
         button.disabled = working || !libraryAvailable;
         if (!libraryAvailable) button.title = "Configure the library integration to enable this action.";
@@ -676,6 +846,7 @@ function renderPartActions(container, part) {
 function setWorking(value) {
     working = value;
     $("refresh").disabled = value;
+    $("catalog-banner-refresh").disabled = value;
     $("open-settings").disabled = value;
     $("open-library-project").disabled = value;
     for (const button of detail.querySelectorAll(".part-actions button")) button.disabled = value || !libraryAvailable;
@@ -683,12 +854,16 @@ function setWorking(value) {
 
 async function changePart(part, operation) {
     if (working) return;
+    if (operation === "remove" && !window.confirm(`Remove ${part.code} from LCSC.IntLib?`)) return;
+    if (operation === "reimport" && !window.confirm(`Re-import ${part.code} from EasyEDA and overwrite its symbol in LCSC.IntLib?`)) return;
     setWorking(true);
-    const action = operation === "place" ? "place" : "add";
+    const reimport = operation === "reimport";
+    const action = operation === "place" ? "place" : operation === "remove" ? "remove" : "add";
     const placeAfterAdd = operation === "addAndPlace";
-    setStatus(`${part.code} · ${action === "place" ? "Starting placement in Altium…" : "Adding to library…"}`);
+    const busyText = action === "place" ? "Starting placement in Altium…" : action === "remove" ? "Removing from library…" : reimport ? "Re-importing from EasyEDA…" : "Adding to library…";
+    setStatus(`${part.code} · ${busyText}`);
     try {
-        const response = await rpc(action, { code: part.code, placeAfterAdd }, progress => setStatus(progress));
+        const response = await rpc(action, { code: part.code, placeAfterAdd, reimport }, progress => setStatus(progress));
         if (action === "add") {
             library[part.code] ??= {};
             try {
@@ -702,6 +877,19 @@ async function changePart(part, operation) {
             if (active?.part.code === part.code) {
                 stopCadModel();
                 setCadMode(false);
+                active.refreshOverview?.();
+                renderPartActions(detail.querySelector(".part-actions"), part);
+            }
+        } else if (action === "remove") {
+            delete library[part.code];
+            const mark = result.querySelector(`[data-code="${part.code}"] .library-mark`);
+            if (mark) mark.textContent = "";
+            if (onlyInstalled) {
+                await search(page);
+            } else if (active?.part.code === part.code) {
+                stopCadModel();
+                setCadMode(false);
+                active.refreshOverview?.();
                 renderPartActions(detail.querySelector(".part-actions"), part);
             }
         }
@@ -878,22 +1066,25 @@ async function loadFacet(target = 0) {
     }
 }
 
-function switchMode(loaded) {
-    if (onlyInstalled && !loaded) {
+function switchMode(mode) {
+    if ((onlyInstalled || onlyFavorites) && mode === "catalog") {
         $("query").value = categoryStates.get($("family").value)?.query || "";
     }
-    onlyInstalled = loaded;
-    $("catalog").setAttribute("aria-pressed", String(!loaded));
-    $("installed").setAttribute("aria-pressed", String(loaded));
-    $("catalog-filters").hidden = loaded;
+    onlyInstalled = mode === "installed";
+    onlyFavorites = mode === "favorites";
+    $("catalog").setAttribute("aria-pressed", String(mode === "catalog"));
+    $("favorites").setAttribute("aria-pressed", String(mode === "favorites"));
+    $("installed").setAttribute("aria-pressed", String(mode === "installed"));
+    $("catalog-filters").hidden = mode !== "catalog";
     search();
 }
 
-$("catalog").onclick = () => switchMode(false);
+$("catalog").onclick = () => switchMode("catalog");
+$("favorites").onclick = () => switchMode("favorites");
 $("installed").onclick = async () => {
     try { library = await rpc("installed"); }
     catch (error) { setStatus(error.message, true); }
-    switchMode(true);
+    switchMode("installed");
 };
 $("query").addEventListener("input", scheduleSearch);
 $("family").onchange = () => { restoreCategoryFilters(); changeCategory(); };
@@ -1061,6 +1252,14 @@ $("open-settings").onclick = async () => {
     }
 };
 libraryFolder.addEventListener("input", updateLibraryPath);
+$("theme-select").addEventListener("change", event => applyTheme(event.target.value));
+$("open-library-folder").onclick = async () => {
+    try {
+        await rpc("openFolder", { path: libraryFolder.value.trim() || $("library-file").value.trim() });
+    } catch (error) {
+        settingsStatus(error.message, true);
+    }
+};
 
 for (const [button, field] of [["browse-library", libraryFolder], ["browse-footprints", footprintsFolder]]) {
     $(button).onclick = async () => {
@@ -1106,6 +1305,7 @@ $("settings-form").onsubmit = async event => {
     }
 };
 
+$("catalog-banner-refresh").onclick = () => $("refresh").click();
 $("refresh").onclick = async () => {
     if (working || refreshDialog.open) return;
     const planId = ++refreshPlanId;
@@ -1136,19 +1336,46 @@ $("refresh").onclick = async () => {
     }
 };
 $("refresh-cancel").onclick = () => refreshDialog.close();
+function setRefreshProgress(text, percent = null) {
+    const box = $("refresh-progress");
+    const bar = $("refresh-progress-bar");
+    if (!text) {
+        box.hidden = true;
+        bar.classList.remove("indeterminate");
+        bar.style.width = "0%";
+        return;
+    }
+    box.hidden = false;
+    $("refresh-progress-text").textContent = text;
+    if (typeof percent === "number" && Number.isFinite(percent)) {
+        const clamped = Math.max(0, Math.min(100, percent));
+        bar.classList.remove("indeterminate");
+        bar.style.width = `${clamped}%`;
+        $("refresh-progress-pct").textContent = `${Math.round(clamped)}%`;
+    } else {
+        bar.classList.add("indeterminate");
+        $("refresh-progress-pct").textContent = "";
+    }
+}
+
 $("refresh-start").onclick = async () => {
     if (working || !refreshDialog.open || !refreshPlan) return;
     const { version } = refreshPlan;
     refreshDialog.close();
     setWorking(true);
     setStatus("Refreshing catalog…");
+    setRefreshProgress("Starting catalog refresh…", null);
     try {
-        await rpc("refresh", { version }, progress => setStatus(progress));
+        await rpc("refresh", { version }, (progress, percent) => {
+            setStatus(progress);
+            setRefreshProgress(progress, percent);
+        });
         await boot();
         setStatus("Catalog refreshed.");
     } catch (error) {
         setStatus(error.message, true);
     } finally {
+        setRefreshProgress(null);
         setWorking(false);
     }
 };

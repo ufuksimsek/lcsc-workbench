@@ -19,8 +19,10 @@ from numeric_filters import UNITS, parse_ranges
 DB = Path(__file__).resolve().parent / "data" / "catalog.sqlite"
 WRITE = threading.Lock()
 CHANGE = threading.Lock()
+SEARCH_LOCK = threading.Lock()
+ACTIVE_SEARCH_DB = None
 PART_FIELDS = ("code", "family", "subcategory", "mpn", "maker", "package", "part_class",
-               "display_value", "display_tolerance", "stock", "description", "specs", "image")
+               "display_value", "display_tolerance", "stock", "unit_price", "description", "specs", "image")
 
 
 @lru_cache(maxsize=128)
@@ -42,6 +44,10 @@ def filters(data):
     result["basic_only"] = data.get("basicOnly") is True
     if data.get("onlyInstalled"):
         result["codes"] = list(altium.installed())
+    elif data.get("onlyFavorites"):
+        favs = data.get("favoriteCodes", [])
+        result["codes"] = [str(c).upper() for c in (favs if isinstance(favs, list) else [])[:500]
+                           if catalog.CODE.fullmatch(str(c))]
     return result
 
 
@@ -60,7 +66,7 @@ def existing_rows(query=""):
             (json.dumps(list(installed)),))}
     result = []
     for code, item in installed.items():
-        row = rows.get(code, {"code": code, "mpn": item["name"].rsplit("__", 1)[0]})
+        row = rows.get(code, {"code": code, "mpn": item["name"].rsplit("__", 1)[0], "stock": 0})
         haystack = row.get("search_text") or f"{code} {row['mpn']}"
         if all(token.casefold() in haystack.casefold() for token in query.split()):
             result.append({key: row.get(key) for key in PART_FIELDS})
@@ -79,10 +85,14 @@ def handle(command, data, progress):
             with CHANGE:
                 catalog.optimize_filters(DB)
                 catalog.upgrade_search(DB)
+                catalog.upgrade_price(DB)
             full, total, date, groups = catalog.summary(DB)
         else:
             full, total, date, groups = False, 0, "—", []
-        summary = {"ready": ready, "sample": ready and catalog.is_sample(DB), "full": full, "total": total, "date": date, "groups": groups,
+        sample = ready and catalog.is_sample(DB)
+        refreshed_at = int(DB.stat().st_mtime) if ready and not sample else None
+        summary = {"ready": ready, "sample": sample, "full": full, "total": total, "date": date,
+                   "refreshedAt": refreshed_at, "groups": groups,
                    "familyLabels": catalog.FAMILY_LABELS, "rangeUnits": UNITS}
         try:
             return {**summary, "installed": altium.installed()}
@@ -116,14 +126,38 @@ def handle(command, data, progress):
             return {"page": page, "total": count,
                     "rows": rows[page * catalog.PAGE_SIZE:(page + 1) * catalog.PAGE_SIZE]}
         sort = data.get("sort", "stock")
-        if sort not in ("code", "display_value", "package", "part_class", "stock", "mpn"):
+        if sort not in ("code", "display_value", "package", "part_class", "stock", "mpn", "unit_price"):
             sort = "stock"
         focus_code = str(data.get("focusCode", "")).upper()
-        page, total, rows = catalog.search(
-            DB, page=page, sort=(sort, bool(data.get("descending", True))),
-            focus_code=focus_code if catalog.CODE.fullmatch(focus_code) else "", **query,
-        )
-        return {"page": page, "total": total, "rows": [{key: row.get(key) for key in PART_FIELDS} for row in rows]}
+        my_db = None
+
+        def track_db(conn):
+            global ACTIVE_SEARCH_DB
+            nonlocal my_db
+            with SEARCH_LOCK:
+                if ACTIVE_SEARCH_DB is not None:
+                    try:
+                        ACTIVE_SEARCH_DB.interrupt()
+                    except sqlite3.Error:
+                        pass
+                ACTIVE_SEARCH_DB = my_db = conn
+
+        try:
+            page, total, rows = catalog.search(
+                DB, page=page, sort=(sort, bool(data.get("descending", True))),
+                focus_code=focus_code if catalog.CODE.fullmatch(focus_code) else "",
+                on_connect=track_db, **query,
+            )
+            return {"page": page, "total": total, "rows": [{key: row.get(key) for key in PART_FIELDS} for row in rows]}
+        except sqlite3.OperationalError as error:
+            if "interrupted" in str(error).lower():
+                return {"page": 0, "total": 0, "rows": [], "cancelled": True}
+            raise
+        finally:
+            with SEARCH_LOCK:
+                global ACTIVE_SEARCH_DB
+                if ACTIVE_SEARCH_DB is my_db:
+                    ACTIVE_SEARCH_DB = None
     if command == "refresh":
         version = data.get("version")
         if not isinstance(version, str) or not version:
@@ -157,6 +191,9 @@ def handle(command, data, progress):
     if command == "place":
         with CHANGE:
             return altium.place_part(code)
+    if command == "remove":
+        with CHANGE:
+            return altium.remove_part(code)
     if command == "add":
         if not DB.is_file():
             raise RuntimeError("Download the catalog before adding parts.")
@@ -164,7 +201,7 @@ def handle(command, data, progress):
             rows = catalog.search(DB, query=code)[2]
             if not rows:
                 raise RuntimeError("This part was not found in the in-stock catalog.")
-            added = altium.add_part(rows[0], progress)
+            added = altium.add_part(rows[0], progress, reimport=data.get("reimport") is True)
             if data.get("placeAfterAdd") is not True:
                 return added
             progress(f"{code} · Starting placement in Altium…")
@@ -179,7 +216,8 @@ def dispatch(request):
     token = request["id"]
     try:
         result = handle(request["action"], request.get("data", {}),
-                        lambda text: send({"id": token, "progress": text}))
+                        lambda text, percent=None: send({"id": token, "progress": text,
+                                                         **({"percent": percent} if percent is not None else {})}))
         send({"id": token, "result": result})
     except Exception as error:
         send({"id": token, "error": str(error) or type(error).__name__})

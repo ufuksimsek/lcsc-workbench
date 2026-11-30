@@ -118,15 +118,14 @@ def save_settings(data):
 
 
 def standard_footprint(part):
-    family, subcategory, package = (part[key] for key in ("family", "subcategory", "package"))
+    subcategory, package = part["subcategory"], part["package"]
     size = CHIP_SIZES.get(package)
     if size and subcategory == "Chip Resistor - Surface Mount":
         folder, label, model = "Resistor - Chip", "RESISTOR - CHIP", f"RES {package}_{size}"
     elif size and subcategory == "Multilayer Ceramic Capacitors MLCC - SMD/SMT":
         folder, label, model = "Capacitor - MLCC", "CAPACITOR - MLCC", f"CAP {package}_{size}"
     else:
-        raise ValueError(f"No standard PCB model is mapped for {FAMILY_LABELS.get(family, family)} · "
-                         f"{subcategory} · {package}.")
+        return None
     footprints = Path(preferences().get("footprints", DEFAULT_FOOTPRINTS))
     library = footprints / folder / f"PCB - {label} - {model}.PCBLIB"
     if not library.is_file():
@@ -136,14 +135,18 @@ def standard_footprint(part):
 
 def integration():
     worker = ROOT / "Library" / "StandardPassives" / "update-intlib.cjs"
+    normalizer = worker.parent / "normalize-export.cjs"
     host = ROOT / "altium-bridge"
     settings_file = ROOT / "ipc" / "appsettings.json"
     queue = ROOT / "ipc" / "intlib-queue"
-    node = shutil.which("node")
-    required = (worker, settings_file, host / "WorkbenchHost.PrjScr", host / "WorkbenchHost.pas")
-    if not node or not queue.is_dir() or not all(file.is_file() for file in required):
+    required = (worker, normalizer, settings_file, host / "WorkbenchHost.PrjScr", host / "WorkbenchHost.pas")
+    if not queue.is_dir() or not all(file.is_file() for file in required):
         raise RuntimeError("Workbench library integration is not configured.")
     settings = json.loads(settings_file.read_text(encoding="utf-8-sig"))
+    configured_node = settings.get("NodeExecutablePath")
+    node = configured_node if configured_node and Path(configured_node).is_file() else shutil.which("node")
+    if not node:
+        raise RuntimeError("Could not find Node.js for Workbench library integration.")
     converter = Path(settings["NpnpExecutablePath"])
     root = Path(settings["LibraryRootDirectory"])
     if not converter.is_file() or not all((root / directory).is_dir() for directory in ("SchLib", "PcbLib")):
@@ -175,7 +178,7 @@ def worker_command(*args):
     try:
         result = subprocess.run(
             [str(node), str(worker), *args], capture_output=True, text=True, encoding="utf-8",
-            errors="replace", timeout=145 if args[0] in {"--place", "--sync-saved-library"} else 16,
+            errors="replace", timeout=145 if args[0] in {"--place", "--remove", "--sync-saved-library"} else 16,
             creationflags=NO_WINDOW,
         )
     except subprocess.TimeoutExpired as error:
@@ -227,6 +230,11 @@ def place_part(code):
     return f"{code} is ready to place. Click the schematic to place it or press Esc to exit."
 
 
+def remove_part(code):
+    worker_command("--remove", code)
+    return f"{code} was removed from LCSC.IntLib."
+
+
 def copy_new(source, target):
     try:
         with target.open("xb") as destination:
@@ -242,8 +250,8 @@ def copy_new(source, target):
             raise RuntimeError(f"The source file is empty ({target.name}).") from None
 
 
-def export_sources(part, temp_dir, converter, schematic_only=False):
-    code = part["code"]
+def export_sources(part, temp_dir, converter, node, worker, schematic_only=False):
+    code = part["code"].upper()
     result = subprocess.run(
         [str(converter), "altium", code, "-o", str(temp_dir), "--language", "en",
          *(["--schlib"] if schematic_only else [])],
@@ -254,37 +262,60 @@ def export_sources(part, temp_dir, converter, schematic_only=False):
     if result.returncode or len(schematic) != 1 or len(footprint) != (0 if schematic_only else 1):
         error = result.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(error[-450:] if error else "Could not load the EasyEDA symbol or footprint.")
-    if not all(f"__{code}" in file.stem.upper() for file in (*schematic, *footprint)):
-        raise RuntimeError("The converter returned a different LCSC part.")
+    normalizer = worker.parent / "normalize-export.cjs"
+    args = [str(node), str(normalizer), code, str(schematic[0]), *([str(footprint[0])] if footprint else [])]
+    check = subprocess.run(
+        args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=15, creationflags=NO_WINDOW,
+    )
+    if check.returncode:
+        detail = check.stderr.strip().splitlines()
+        message = next((line.split("Error: ", 1)[1] for line in detail if "Error: " in line), "")
+        raise RuntimeError(message or "The converter returned a different LCSC part.")
     return schematic[0], footprint[0] if footprint else None
 
 
-def add_part(part, notify=lambda _message: None, dry_run=False):
+def replace_file(source, target):
+    temp = target.with_suffix(target.suffix + f".tmp-{os.getpid()}")
+    try:
+        shutil.copyfile(source, temp)
+        temp.replace(target)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def add_part(part, notify=lambda _message: None, dry_run=False, reimport=False):
     if not CODE.fullmatch(part["code"]):
         raise ValueError("Invalid LCSC code.")
     node, worker, queue, converter, root = integration()
     code = part["code"].upper()
-    if not dry_run and code in installed():
+    if not dry_run and not reimport and code in installed():
         return f"{code} is already in LCSC.IntLib."
     category = PASSIVES.get(part["family"], "")
     prefix = re.sub(r"[^A-Za-z0-9_.+-]", "_", part["mpn"]).strip(".")[:85] or code
     basename = f"{code}_{prefix}"
     schematic = root / "SchLib" / f"{basename}.SchLib"
-    footprint, model = standard_footprint(part) if category else (root / "PcbLib" / f"{basename}.PcbLib", "")
+    standard = standard_footprint(part) if category else None
+    footprint, model = standard if standard is not None else (root / "PcbLib" / f"{basename}.PcbLib", "")
 
-    if dry_run or not (schematic.is_file() and footprint.is_file()):
+    if dry_run or reimport or not (schematic.is_file() and footprint.is_file()):
         notify(f"Downloading {code} {'symbol' if model else 'symbol and footprint'}…")
         with tempfile.TemporaryDirectory(prefix="lcsc-workbench-") as temp:
-            src_sch, src_pcb = export_sources(part, Path(temp), converter, schematic_only=bool(model))
+            src_sch, src_pcb = export_sources(part, Path(temp), converter, node, worker, schematic_only=bool(model))
             reference = symbol_reference(node, worker, src_sch)
             if dry_run:
                 return f"Test import completed for {code} ({reference})."
-            # Do not mix cached artwork from another export with a newly converted file.
-            if not model and schematic.exists() != footprint.exists():
-                raise RuntimeError("A component source file is missing. The existing file was preserved.")
-            copy_new(src_sch, schematic)
-            if src_pcb is not None:
-                copy_new(src_pcb, footprint)
+            if reimport:
+                replace_file(src_sch, schematic)
+                if src_pcb is not None:
+                    replace_file(src_pcb, footprint)
+            else:
+                # Do not mix cached artwork from another export with a newly converted file.
+                if not model and schematic.exists() != footprint.exists():
+                    raise RuntimeError("A component source file is missing. The existing file was preserved.")
+                copy_new(src_sch, schematic)
+                if src_pcb is not None:
+                    copy_new(src_pcb, footprint)
     reference = symbol_reference(node, worker, schematic)
     if not reference.upper().endswith(f"__{code}"):
         raise RuntimeError("The source symbol has a different LCSC code.")
@@ -294,11 +325,12 @@ def add_part(part, notify=lambda _message: None, dry_run=False):
     pending = request.with_suffix(".pending")
     pending.write_text(
         f"[Job]\nCode={code}\nSymbol={reference}\nCategory={category}\n"
-        f"Description={description}\nPartCount=1\nSchLib={schematic}\nPcbLib={footprint}\nStandardModel={model}\n",
+        f"Description={description}\nPartCount=1\nSchLib={schematic}\nPcbLib={footprint}\n"
+        f"StandardModel={model}\nReimport={1 if reimport else 0}\n",
         encoding="utf-8",
     )
     pending.rename(request)
-    notify(f"Waiting for Altium to compile {code}…")
+    notify(f"Waiting for Altium to {'re-import' if reimport else 'compile'} {code}…")
     process = subprocess.Popen(
         [str(node), str(worker)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW
     )
@@ -306,7 +338,7 @@ def add_part(part, notify=lambda _message: None, dry_run=False):
     deadline = time.monotonic() + 140
     while time.monotonic() < deadline:
         if done.is_file():
-            return f"{code} is ready in LCSC.IntLib."
+            return f"{code} {'was re-imported into' if reimport else 'is ready in'} LCSC.IntLib."
         if failed.is_file():
             lines = (queue / "updates.log").read_text(encoding="utf-8", errors="replace").splitlines()
             detail = next((line.split(f"{request.name}: ", 1)[1] for line in reversed(lines)

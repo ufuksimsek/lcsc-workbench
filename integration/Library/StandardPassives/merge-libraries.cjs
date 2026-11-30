@@ -115,11 +115,52 @@ function pcbLink(data) {
   }));
 }
 
+const fontFieldPattern = /^(?:FONTIDCOUNT|(?:FONTNAME|SIZE|BOLD|ITALIC|UNDERLINE|STRIKEOUT|ROTATION|CHARSET)\d+)=/i;
+
+function parseFonts(fields) {
+  const count = Number(parameter(fields, 'FontIdCount')) || 0;
+  const result = [];
+  for (let id = 1; id <= count; id++) {
+    const suffix = new RegExp(`^(FONTNAME|SIZE|BOLD|ITALIC|UNDERLINE|STRIKEOUT|ROTATION|CHARSET)${id}=(.*)$`, 'i');
+    const props = new Map();
+    for (const field of fields) {
+      const match = suffix.exec(field);
+      if (match) props.set(fold(match[1]), match[2]);
+    }
+    const signature = [...props.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([k, v]) => `${k}=${v}`).join('|');
+    result.push({ props, signature });
+  }
+  return result;
+}
+
+function serializeFonts(fonts) {
+  const out = [`FONTIDCOUNT=${fonts.length}`];
+  fonts.forEach((font, idx) => {
+    const id = idx + 1;
+    for (const [k, v] of font.props) out.push(`${k}${id}=${v}`);
+  });
+  return out;
+}
+
+function remapFontIds(data, fontMap) {
+  if (!fontMap.size) return data;
+  return Buffer.concat(records(data, 0xffffff).map(record => {
+    if (record[3]) return record;
+    const text = record.toString('latin1', 4);
+    const updated = text.replace(/(\|FONTID=)(\d+)/gi, (full, prefix, rawId) => {
+      const next = fontMap.get(Number(rawId));
+      return next ? `${prefix}${next}` : full;
+    });
+    return updated === text ? record : frame(Buffer.from(updated, 'latin1'));
+  }));
+}
+
 function schematicLibrary(files, output) {
   const base = read(files[0]);
   const used = rootKeys(base);
   const components = new Map();
-  let commonHeader, fonts, hasBinaryIndex;
+  let commonHeader, mergedFonts, hasBinaryIndex;
   let weight = 1;
   for (const [fileIndex, filename] of files.entries()) {
     const file = fileIndex === 0 ? base : read(filename);
@@ -128,18 +169,35 @@ function schematicLibrary(files, output) {
     const end = 4 + header.readUInt32LE(0);
     if (end > header.length) throw new Error('Invalid schematic library header in ' + basename(filename));
     const fields = parameters(header.subarray(0, end));
-    const count = Number(parameter(fields, 'CompCount'));
+    const fixNpnpFont = parameter(fields, 'FontIdCount') === '1' && parameter(fields, 'Size1') === '4';
+    const normalizedFields = fixNpnpFont
+      ? fields.map(field => /^SIZE1=4$/i.test(field) ? 'SIZE1=10' : field)
+      : fields;
+    const count = Number(parameter(normalizedFields, 'CompCount'));
     const aliases = schematicAliases(file);
-    const fontTable = fields.filter(field => /^(?:FONTIDCOUNT|FONTNAME\d+|SIZE\d+|BOLD\d+|ITALIC\d+|UNDERLINE\d+|STRIKEOUT\d+|ROTATION\d+|CHARSET\d+)=/i.test(field))
-      .map(field => field.replace(/^[^=]+/, fold)).sort().join('|');
+    const fileFonts = parseFonts(normalizedFields);
+    const fontMap = new Map();
     if (fileIndex === 0) {
-      commonHeader = fields.filter(field => !indexFields.test(field.split('=')[0]) &&
+      commonHeader = normalizedFields.filter(field => !indexFields.test(field.split('=')[0]) &&
+        !fontFieldPattern.test(field) &&
         !/^(COMPCOUNT|WEIGHT|%UTF8%COMPDESCR\d+)=/i.test(field));
-      fonts = fontTable;
+      mergedFonts = [...fileFonts];
       hasBinaryIndex = end < header.length;
-    } else if (fonts !== fontTable || !stream(file, 'Storage').equals(stream(base, 'Storage')) ||
-      !stream(file, 'LibAdditional').equals(stream(base, 'LibAdditional'))) {
-      throw new Error('Schematic libraries have different shared fonts, icons, or metadata');
+    } else {
+      if (!stream(file, 'Storage').equals(stream(base, 'Storage')) ||
+          !stream(file, 'LibAdditional').equals(stream(base, 'LibAdditional'))) {
+        throw new Error('Schematic libraries have different shared icons or metadata');
+      }
+      fileFonts.forEach((font, idx) => {
+        const oldId = idx + 1;
+        let matchIndex = mergedFonts.findIndex(existing => existing.signature === font.signature);
+        if (matchIndex < 0) {
+          matchIndex = mergedFonts.length;
+          mergedFonts.push(font);
+        }
+        const newId = matchIndex + 1;
+        if (newId !== oldId) fontMap.set(oldId, newId);
+      });
     }
     if (!Number.isInteger(count) || count < 1 || count > file.FullPaths.length) {
       throw new Error('Invalid component count in ' + basename(filename));
@@ -160,7 +218,9 @@ function schematicLibrary(files, output) {
       const targetKey = fileIndex === 0 ? sourceKey : allocateKey(sourceKey, used);
       const children = subtree(file, sourceKey);
       for (const [child, data] of children) {
-        setStream(base, targetKey + '/' + child, child === 'Data' && !isMergedSource ? pcbLink(data) : data);
+        let nextData = child === 'Data' && !isMergedSource ? pcbLink(data) : data;
+        if (child === 'Data' && fontMap.size) nextData = remapFontIds(nextData, fontMap);
+        setStream(base, targetKey + '/' + child, nextData);
       }
       const suffix = new RegExp('^(?:%UTF8%)?(?:LibRef|CompDescr|PartCount)' + index + '=', 'i');
       const rowFields = fields.filter(field => suffix.test(field)).map(field =>
@@ -173,7 +233,7 @@ function schematicLibrary(files, output) {
     field.replace(/\d+=/, index + '=')));
   const aliases = rows.filter(row => row.name !== row.targetKey);
   setStream(base, 'FileHeader', Buffer.concat([
-    textFrame('|' + [...commonHeader, 'WEIGHT=' + weight, 'COMPCOUNT=' + rows.length, ...fields].join('|')),
+    textFrame('|' + [...commonHeader, ...serializeFonts(mergedFonts), 'WEIGHT=' + weight, 'COMPCOUNT=' + rows.length, ...fields].join('|')),
     ...(hasBinaryIndex ? [uint(rows.length), ...rows.map(row => pascal(row.name))] : []),
   ]));
   if (aliases.length || stream(base, 'SectionKeys').length) {
@@ -265,4 +325,68 @@ function pcbLibrary(files, output, reuseModel) {
   CFB.writeFile(base, output);
 }
 
-module.exports = { schematicLibrary, pcbLibrary };
+function removeSchematicComponent(sourceFile, outputFile, symbolName) {
+  const file = read(sourceFile);
+  const header = stream(file, 'FileHeader');
+  const end = 4 + header.readUInt32LE(0);
+  if (end > header.length) throw new Error('Invalid schematic library header in ' + basename(sourceFile));
+  const fields = parameters(header.subarray(0, end));
+  const count = Number(parameter(fields, 'CompCount'));
+  if (!Number.isInteger(count) || count < 1) throw new Error('Invalid component count in ' + basename(sourceFile));
+  const aliases = schematicAliases(file);
+  const binaryIndex = header.subarray(end);
+  const hasBinaryIndex = binaryIndex.length > 0;
+  const names = hasBinaryIndex ? records(binaryIndex.subarray(4)).map(fromPascal) :
+    Array.from({ length: count }, (_, index) => parameter(fields, 'LibRef' + index));
+  if (names.length !== count || names.some(name => !name)) {
+    throw new Error('Invalid schematic library index in ' + basename(sourceFile));
+  }
+  const commonHeader = fields.filter(field => !indexFields.test(field.split('=')[0]) &&
+    !/^(COMPCOUNT|WEIGHT|%UTF8%COMPDESCR\d+)=/i.test(field));
+  const weight = Number(parameter(fields, 'Weight')) || 1;
+
+  const targetFold = fold(symbolName);
+  const kept = [];
+  let removedKey = null;
+  for (let index = 0; index < count; index++) {
+    const name = names[index];
+    const sourceKey = aliases.get(name) || name.replace(/[\\/]/g, '_').slice(0, 31);
+    if (fold(name) === targetFold) {
+      removedKey = sourceKey;
+      continue;
+    }
+    const suffix = new RegExp('^(?:%UTF8%)?(?:LibRef|CompDescr|PartCount)' + index + '=', 'i');
+    const rowFields = fields.filter(field => suffix.test(field)).map(field =>
+      header.includes(Buffer.from('|' + field + '|||', 'latin1')) ? field + '||' : field);
+    kept.push({ name, targetKey: sourceKey, fields: rowFields });
+  }
+  if (!removedKey) throw new Error('Schematic symbol not found in LCSC.SchLib: ' + symbolName);
+  if (kept.length === 0) throw new Error('At least one component must remain in LCSC.IntLib.');
+
+  // Build a fresh CFB container to avoid cfb_del reparenting sibling storages.
+  const clean = CFB.utils.cfb_new();
+  const storage = stream(file, 'Storage');
+  if (storage.length) setStream(clean, 'Storage', storage);
+  const libAdditional = stream(file, 'LibAdditional');
+  if (libAdditional.length) setStream(clean, 'LibAdditional', libAdditional);
+  for (const row of kept) {
+    for (const [child, data] of subtree(file, row.targetKey)) {
+      setStream(clean, row.targetKey + '/' + child, data);
+    }
+  }
+
+  const nextFields = kept.flatMap((row, index) => row.fields.map(field =>
+    field.replace(/\d+=/, index + '=')));
+  const nextAliases = kept.filter(row => row.name !== row.targetKey);
+  setStream(clean, 'FileHeader', Buffer.concat([
+    textFrame('|' + [...commonHeader, 'WEIGHT=' + weight, 'COMPCOUNT=' + kept.length, ...nextFields].join('|')),
+    ...(hasBinaryIndex ? [uint(kept.length), ...kept.map(row => pascal(row.name))] : []),
+  ]));
+  if (nextAliases.length || stream(file, 'SectionKeys').length) {
+    setStream(clean, 'SectionKeys', textFrame('|KeyCount=' + nextAliases.length +
+      nextAliases.map((row, index) => '|LibRef' + index + '=' + row.name + '|SectionKey' + index + '=' + row.targetKey).join('')));
+  }
+  CFB.writeFile(clean, outputFile);
+}
+
+module.exports = { schematicLibrary, pcbLibrary, removeSchematicComponent };

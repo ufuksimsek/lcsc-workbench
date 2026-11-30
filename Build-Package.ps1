@@ -1,13 +1,28 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string]$OutputDirectory,
-    [string]$Dotnet = 'dotnet.exe',
-    [string]$Python = 'python.exe',
-    [string]$AltiumSystemDir = (Join-Path $env:ProgramFiles 'Altium\AD26\System')
+    [string]$Dotnet,
+    [string]$Python,
+    [string]$AltiumSystemDir
 )
 $ErrorActionPreference = 'Stop'
+if (!$Dotnet) {
+    $userDotnet = Join-Path $env:LOCALAPPDATA 'Microsoft\dotnet\dotnet.exe'
+    $Dotnet = if (Test-Path -LiteralPath $userDotnet -PathType Leaf) { $userDotnet } else { 'dotnet.exe' }
+}
+if (!$Python) {
+    $userPy = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python313\python.exe'
+    $Python = if (Test-Path -LiteralPath $userPy -PathType Leaf) { $userPy } else { 'python.exe' }
+}
+if (!$AltiumSystemDir) {
+    $AltiumSystemDir = @('Altium\AD26\System', 'Altium\ADAgile\System') |
+        ForEach-Object { Join-Path $env:ProgramFiles $_ } |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_ 'Altium.SDK.dll') -PathType Leaf } |
+        Select-Object -First 1
+    if (!$AltiumSystemDir) { $AltiumSystemDir = Join-Path $env:ProgramFiles 'Altium\AD26\System' }
+}
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
-$package = Join-Path $OutputDirectory 'LCSC-Workbench-v0.1.14-beta'
+$package = Join-Path $OutputDirectory 'LCSC-Workbench-v0.1.15-beta'
 $archive = "$package.zip"
 if ((Test-Path -LiteralPath $package) -or (Test-Path -LiteralPath $archive)) {
     throw 'Choose an output directory that does not already contain this version.'
@@ -52,7 +67,7 @@ foreach ($family in 'Resistor - Chip','Capacitor - MLCC') {
     $assets | Copy-Item -Destination $destination
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'footprints\README.md') -Destination (Join-Path $extension 'footprints')
-foreach ($file in 'README.md','USAGE.txt','THIRD-PARTY.md','LICENSE','Install.ps1','registration.xml','WorkbenchLauncher.rcs') {
+foreach ($file in 'README.md','CHANGELOG.md','USAGE.txt','THIRD-PARTY.md','LICENSE','Install.cmd','Uninstall.cmd','Install.ps1','registration.xml','WorkbenchLauncher.rcs') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $package
 }
 Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'backend') -File -Filter '*.py' |
@@ -60,11 +75,19 @@ Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'backend') -File -Filter '*.
 foreach ($file in 'CHANGES.md','altium-bridge\WorkbenchHost.pas','altium-bridge\WorkbenchHost.PrjScr',
     'Library\StandardPassives\package.json','Library\StandardPassives\package-lock.json',
     'Library\StandardPassives\update-intlib.cjs','Library\StandardPassives\standardize-passive.cjs','Library\StandardPassives\merge-libraries.cjs',
-    'Library\StandardPassives\retarget-junction.ps1') {
+    'Library\StandardPassives\normalize-export.cjs','Library\StandardPassives\retarget-junction.ps1') {
     Copy-Item -LiteralPath (Join-Path "$PSScriptRoot\integration" $file) -Destination (Join-Path "$package\integration" $file)
 }
 & $Python -X utf8 (Join-Path $PSScriptRoot 'backend\sample_catalog.py') (Join-Path $package 'sample-catalog.sqlite')
 if ($LASTEXITCODE -ne 0) { throw 'Sample catalog build failed.' }
+$forbidden = @(Get-ChildItem -LiteralPath $package -Recurse -File | Where-Object {
+    ($_.Extension -ieq '.dll' -and $_.Name -ine 'LCSCWorkbenchPanel.dll') -or
+    $_.Extension -in '.pdb','.log','.alf','.lic','.bak' -or
+    $_.Name -in 'appsettings.json','backend.json','library-settings.ini'
+})
+if ($forbidden.Count -gt 0) {
+    throw ('Refusing to package forbidden files: ' + (($forbidden | ForEach-Object { $_.FullName }) -join ', '))
+}
 Compress-Archive -LiteralPath $package -DestinationPath $archive
 (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($archive) |
     Set-Content -LiteralPath "$archive.sha256" -Encoding ascii

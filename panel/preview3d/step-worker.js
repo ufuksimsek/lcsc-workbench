@@ -1,11 +1,15 @@
 importScripts("./occt-import-js.js");
 
+let importerPromise = null;
+
 self.onmessage = async ({ data }) => {
+    const { id, buffers } = data;
     try {
-        const importer = await occtimportjs();
+        importerPromise ??= occtimportjs();
+        const importer = await importerPromise;
         let vertices = 0, triangles = 0;
         const transfers = [];
-        const meshes = data.map(bytes => {
+        const meshes = buffers.map(bytes => {
             const result = importer.ReadStepFile(bytes, { linearDeflection: 0.002 });
             if (!result.success || !result.meshes.length) throw new Error("The STEP model could not be read.");
             return result.meshes.map(mesh => {
@@ -20,8 +24,8 @@ self.onmessage = async ({ data }) => {
                 return { position, normal, index, color: mesh.color };
             });
         });
-        self.postMessage({ meshes }, transfers);
+        self.postMessage({ id, meshes }, transfers);
     } catch (error) {
-        self.postMessage({ error: error.message || "The STEP model could not be read." });
+        self.postMessage({ id, error: error.message || "The STEP model could not be read." });
     }
 };

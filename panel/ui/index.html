@@ -12,6 +12,7 @@
   <header class="mast">
     <nav aria-label="Part source">
       <button id="catalog" aria-pressed="true">Catalog</button>
+      <button id="favorites" aria-pressed="false">★ Favorites</button>
       <button id="installed" aria-pressed="false">LCSC.IntLib</button>
     </nav>
     <button id="open-library-project" type="button">Edit Library</button>
@@ -33,14 +34,18 @@
         <button id="clear-category-filters" type="button">Clear Filters</button>
         <label class="basic-filter"><input id="basic-only" type="checkbox">Basic only</label>
         <select id="sort" aria-label="Sort results">
-          <option value="stock">Stock ↓</option><option value="code">LCSC ↑</option>
-          <option value="mpn">MPN ↑</option><option value="package">Package ↑</option>
-          <option value="display_value">Value ↑</option>
+          <option value="stock">Stock ↓</option><option value="unit_price">Price ↑</option>
+          <option value="code">LCSC ↑</option><option value="mpn">MPN ↑</option>
+          <option value="package">Package ↑</option><option value="display_value">Value ↑</option>
         </select>
       </div>
       <div id="recommended-filters" class="quick-filters" role="group" aria-label="Recommended category filters" hidden></div>
       <div id="chips" class="chips" hidden></div>
     </section>
+  </div>
+  <div id="catalog-banner" class="catalog-banner" role="region" aria-label="Catalog setup" hidden>
+    <p id="catalog-banner-text"></p>
+    <button id="catalog-banner-refresh" type="button" class="primary">Download Full Catalog</button>
   </div>
   <main id="workspace" aria-label="Catalog">
     <section id="results" class="results">
@@ -62,7 +67,14 @@
     </header>
     <div id="cad-drawings" class="cad-drawings">
       <figure>
-        <figcaption>Symbol</figcaption>
+        <figcaption class="cad-caption">
+          <span id="cad-symbol-caption">Symbol</span>
+          <span id="cad-symbol-nav" class="cad-part-nav" hidden>
+            <button id="cad-symbol-prev" class="icon" type="button" aria-label="Previous symbol part">‹</button>
+            <span id="cad-symbol-part"></span>
+            <button id="cad-symbol-next" class="icon" type="button" aria-label="Next symbol part">›</button>
+          </span>
+        </figcaption>
         <button id="cad-symbol" class="cad-image" type="button" aria-label="Enlarge symbol" disabled></button>
       </figure>
       <figure>
@@ -75,6 +87,15 @@
       <p id="cad-model-status" role="status"></p>
     </div>
   </section>
+  <div id="refresh-progress" class="refresh-progress" role="status" aria-live="polite" hidden>
+    <div class="refresh-progress-head">
+      <span id="refresh-progress-text">Refreshing catalog…</span>
+      <span id="refresh-progress-pct"></span>
+    </div>
+    <div class="refresh-progress-track">
+      <div id="refresh-progress-bar"></div>
+    </div>
+  </div>
   <footer>
     <span id="status" role="status">Catalog stock</span>
     <div class="pages"><button id="previous" class="icon" aria-label="Previous page">‹</button><span id="page">—</span><button id="next" class="icon" aria-label="Next page">›</button></div>
@@ -110,13 +131,21 @@
         </div>
         <p id="library-location-help" class="settings-hint"></p>
         <label for="library-file">Compiled library path</label>
-        <input id="library-file" type="text" readonly spellcheck="false">
+        <div class="path-control">
+          <input id="library-file" type="text" readonly spellcheck="false">
+          <button id="open-library-folder" type="button" aria-label="Open library folder in Explorer">Open</button>
+        </div>
         <label for="footprints-folder">Standard footprints folder</label>
         <div class="path-control">
           <input id="footprints-folder" type="text" spellcheck="false" autocomplete="off" required>
           <button id="browse-footprints" type="button" aria-label="Browse standard footprints folder">Browse</button>
         </div>
         <p class="settings-hint">Workbench includes default footprints for supported chip resistors and MLCCs.</p>
+        <label for="theme-select">Panel theme</label>
+        <select id="theme-select" aria-label="Panel theme">
+          <option value="dark">Dark</option>
+          <option value="light">Light</option>
+        </select>
       </fieldset>
       <section id="support-contact" aria-labelledby="support-title" hidden>
         <h2 id="support-title">Support &amp; Feedback</h2>

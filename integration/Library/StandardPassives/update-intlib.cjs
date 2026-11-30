@@ -3,7 +3,7 @@ const path = require('node:path');
 const cp = require('node:child_process');
 const zlib = require('node:zlib');
 const CFB = require('cfb');
-const { schematicLibrary, pcbLibrary } = require('./merge-libraries.cjs');
+const { schematicLibrary, pcbLibrary, removeSchematicComponent } = require('./merge-libraries.cjs');
 
 const root = path.resolve(__dirname, '..', '..');
 const library = path.join(root, 'Library');
@@ -24,7 +24,84 @@ const jobNames = () => fs.readdirSync(queue).filter(name => /^[\da-f-]{36}\.ini$
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 function log(message) {
-  fs.appendFileSync(updatesLog, `${new Date().toISOString()} ${message}\r\n`);
+  try {
+    fs.appendFileSync(updatesLog, `${new Date().toISOString()} ${message}\r\n`);
+  } catch {
+    // Ignore logging errors when invoked outside a full queue workspace (e.g. unit tests).
+  }
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
+}
+
+function acquireLock(target) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(target, 'wx');
+      fs.writeFileSync(fd, String(process.pid) + '\n');
+      return fd;
+    } catch (error) {
+      if (error.code !== 'EEXIST' || attempt > 0) throw error;
+      let stale = false;
+      try {
+        const raw = fs.readFileSync(target, 'utf8').trim();
+        const pid = Number.parseInt(raw, 10);
+        if (Number.isInteger(pid) && pid > 0) {
+          stale = !isProcessAlive(pid);
+        } else {
+          const ageMs = Date.now() - fs.statSync(target).mtimeMs;
+          stale = ageMs > 10_000;
+        }
+      } catch (readError) {
+        if (readError.code === 'ENOENT') continue;
+      }
+      if (!stale) throw error;
+      try {
+        fs.unlinkSync(target);
+        log(`RECOVERED stale lock ${path.basename(target)}`);
+      } catch (unlinkError) {
+        if (unlinkError.code !== 'ENOENT') throw error;
+      }
+    }
+  }
+}
+
+function releaseLock(fd, target) {
+  try { fs.closeSync(fd); } catch {}
+  try { fs.unlinkSync(target); } catch {}
+}
+
+function pruneRevisions(keep = 5) {
+  let activeDir = '';
+  try { activeDir = path.resolve(path.dirname(activeLibrary())).toLowerCase(); } catch {}
+  for (const parent of [path.join(library, '.intlib-builds'), publications]) {
+    if (!fs.existsSync(parent)) continue;
+    let entries;
+    try {
+      entries = fs.readdirSync(parent, { withFileTypes: true })
+        .filter(entry => entry.isDirectory() && entry.name.toLowerCase() !== 'current')
+        .map(entry => {
+          const full = path.join(parent, entry.name);
+          return { full, mtime: fs.statSync(full).mtimeMs };
+        })
+        .sort((a, b) => b.mtime - a.mtime);
+    } catch {
+      continue;
+    }
+    let kept = 0;
+    for (const { full } of entries) {
+      if (path.resolve(full).toLowerCase() === activeDir) continue;
+      if (++kept <= keep) continue;
+      try { fs.rmSync(full, { recursive: true, force: true }); } catch {}
+    }
+  }
 }
 
 function atomicWrite(target, data) {
@@ -271,7 +348,7 @@ function retarget(folder) {
   if (path.dirname(folder).toLowerCase() !== publications.toLowerCase() ||
       !/^C[1-9]\d+-[a-z0-9]+$/i.test(path.basename(folder))) throw new Error('Invalid LCSC publication target');
   cp.execFileSync('powershell.exe', [
-    '-NoProfile', '-NonInteractive', '-File', path.join(__dirname, 'retarget-junction.ps1'),
+    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'retarget-junction.ps1'),
     '-Junction', currentDirectory, '-Target', folder,
   ], { windowsHide: true, timeout: 15000 });
 }
@@ -318,7 +395,8 @@ async function update(jobPath, jobName, { verificationRoot, rebuildExisting = fa
   const previous = firstBuild ? new Map() : crossReferences(prior).components;
   const expected = job?.Symbol.toUpperCase();
   const alreadyPresent = previous.has(expected);
-  if (alreadyPresent && !rebuildExisting) {
+  const reimport = job?.Reimport === '1' && alreadyPresent;
+  if (alreadyPresent && !rebuildExisting && !reimport) {
     log(`SKIP ${job.Code} is already in LCSC.IntLib`);
     return;
   }
@@ -328,7 +406,14 @@ async function update(jobPath, jobName, { verificationRoot, rebuildExisting = fa
   if (!firstBuild && existing.length === 0) throw new Error('Canonical project has no existing library sources');
   const consolidated = existing.length === 2 && consolidatedSources.every(file => existing.includes(file));
   if (!job && (firstBuild || consolidated)) return;
-  const source = job && !alreadyPresent ? standardSource(job, verificationRoot && path.join(verificationRoot, 'StandardPassives')) : null;
+  if (reimport) {
+    for (const dir of [path.join(__dirname, 'Generated'), path.join(__dirname, 'Generated', 'SharedFootprints')]) {
+      fs.rmSync(path.join(dir, path.basename(job.SchLib)), { force: true });
+    }
+  }
+  const source = job && (!alreadyPresent || reimport)
+    ? standardSource(job, verificationRoot && path.join(verificationRoot, 'StandardPassives'))
+    : null;
   const sources = [...existing];
   if (source) {
     sources.push(source);
@@ -347,19 +432,30 @@ async function update(jobPath, jobName, { verificationRoot, rebuildExisting = fa
   const stagedProject = path.join(work, 'LCSC.LibPkg');
   const statusFile = path.join(work, 'compile.status');
   const [stagedSch, stagedPcb] = consolidatedSources.map(file => path.join(work, path.basename(file)));
-  schematicLibrary(sources.filter(file => /\.schlib$/i.test(file)), stagedSch);
-  pcbLibrary(sources.filter(file => /\.pcblib$/i.test(file)), stagedPcb, source && job.StandardModel);
+  let schSources = sources.filter(file => /\.schlib$/i.test(file));
+  if (reimport) {
+    if (previous.size === 1) {
+      schSources = [source];
+    } else {
+      const stripped = path.join(work, 'stripped.SchLib');
+      removeSchematicComponent(consolidatedSources[0], stripped, job.Symbol);
+      schSources = [stripped, source];
+    }
+  }
+  const reuseFootprint = source && (job.StandardModel || (reimport ? previous.get(expected)?.models?.[0] : ''));
+  schematicLibrary(schSources, stagedSch);
+  pcbLibrary(sources.filter(file => /\.pcblib$/i.test(file)), stagedPcb, reuseFootprint);
   stageProject([stagedSch, stagedPcb], stagedProject);
   atomicWrite(controlFile, '\uFEFF[Compile]\r\nProject=' + stagedProject + '\r\nStatus=' + statusFile +
     (consolidated && !verificationRoot ? '\r\nCheckSourceEditors=1' : '') + '\r\n');
-  log(`BUILD ${code} from LCSC.SchLib and LCSC.PcbLib`);
+  log(`${reimport ? 'REIMPORT' : 'BUILD'} ${code} from LCSC.SchLib and LCSC.PcbLib`);
   await requestAltium('CompileWorkbenchLibrary', statusFile);
 
   const candidate = fs.readFileSync(path.join(work, 'Project Outputs for LCSC', 'LCSC.IntLib'));
   const { components, container } = crossReferences(candidate);
   const added = components.get(expected);
   if (job && (!added || added.models.length === 0)) throw new Error('Compiled result does not contain the requested symbol and PCB model');
-  if (components.size !== previous.size + Number(Boolean(source))) throw new Error('Compiled result has an unexpected component count');
+  if (components.size !== previous.size + Number(Boolean(source) && !reimport)) throw new Error('Compiled result has an unexpected component count');
   if (job?.StandardModel && !added.models.includes(job.StandardModel)) {
     throw new Error(`Compiled footprint does not match ${job.StandardModel}`);
   }
@@ -444,7 +540,7 @@ async function update(jobPath, jobName, { verificationRoot, rebuildExisting = fa
     writeSources();
     retarget(nextDirectory);
     switched = true;
-    await refreshStable(statusFile, components.size, added?.name);
+    await refreshStable(statusFile, components.size, added?.name, reimport);
   } catch (error) {
     restoreSources();
     if (switched) {
@@ -454,6 +550,7 @@ async function update(jobPath, jobName, { verificationRoot, rebuildExisting = fa
     throw error;
   }
   log(`PUBLISHED ${code} (${components.size} components in two source libraries) [${jobName}]`);
+  pruneRevisions();
 }
 
 function activeIndex() {
@@ -559,7 +656,7 @@ function previewModel(code) {
 
 async function syncSavedLibrary({ force = false } = {}) {
   if (!fs.existsSync(activeFile)) return false;
-  const lock = fs.openSync(lockFile, 'wx');
+  const lock = acquireLock(lockFile);
   try {
     const previousFile = activeLibrary();
     const modifiedAt = filename => fs.statSync(filename, { bigint: true }).mtimeNs;
@@ -631,10 +728,83 @@ async function syncSavedLibrary({ force = false } = {}) {
       throw error;
     }
     log('PUBLISHED ' + (manual ? 'Altium manual build' : 'saved library build') + ' with ' + next.size + ' components');
+    pruneRevisions();
     return true;
   } finally {
-    fs.closeSync(lock);
-    fs.unlinkSync(lockFile);
+    releaseLock(lock, lockFile);
+  }
+}
+
+async function removePart(rawCode) {
+  const code = String(rawCode || '').toUpperCase();
+  if (!/^C[1-9]\d{2,10}$/.test(code)) throw new Error('Invalid LCSC code.');
+  const lock = acquireLock(lockFile);
+  try {
+    const intLib = activeLibrary();
+    const prior = fs.readFileSync(intLib);
+    const previous = crossReferences(prior).components;
+    const { entries } = activeIndex();
+    const part = entries[code];
+    if (!part) throw new Error(`${code} is not in LCSC.IntLib.`);
+    const expected = part.name.toUpperCase();
+    const existing = projectSources(fs.readFileSync(projectFile, 'latin1'));
+    const consolidated = existing.length === 2 && consolidatedSources.every(file => existing.includes(file));
+    if (!consolidated) throw new Error('LCSC.LibPkg must use consolidated source libraries before removing a part.');
+
+    const builds = path.join(library, '.intlib-builds');
+    fs.mkdirSync(builds, { recursive: true });
+    const work = fs.mkdtempSync(path.join(builds, `${code}-`));
+    const stagedProject = path.join(work, 'LCSC.LibPkg');
+    const statusFile = path.join(work, 'compile.status');
+    const [stagedSch, stagedPcb] = consolidatedSources.map(file => path.join(work, path.basename(file)));
+    removeSchematicComponent(consolidatedSources[0], stagedSch, part.name);
+    fs.copyFileSync(consolidatedSources[1], stagedPcb);
+    stageProject([stagedSch, stagedPcb], stagedProject);
+
+    atomicWrite(controlFile, '\uFEFF[Compile]\r\nProject=' + stagedProject + '\r\nStatus=' + statusFile + '\r\nCheckSourceEditors=1\r\n');
+    log(`REMOVE ${code} (${part.name}) from LCSC.SchLib`);
+    await requestAltium('CompileWorkbenchLibrary', statusFile);
+
+    const candidate = fs.readFileSync(path.join(work, 'Project Outputs for LCSC', 'LCSC.IntLib'));
+    const { components } = crossReferences(candidate);
+    if (components.has(expected) || components.size !== previous.size - 1) {
+      throw new Error('Compiled result does not match the expected remaining components.');
+    }
+    for (const [name, previousPart] of previous) {
+      if (name === expected) continue;
+      const current = components.get(name);
+      if (!current || previousPart.models.some(model => !current.models.includes(model))) {
+        throw new Error(`Compiled result would lose ${name} or one of its models`);
+      }
+    }
+
+    const generation = path.basename(work);
+    const nextDirectory = path.join(publications, generation);
+    fs.mkdirSync(publications, { recursive: true });
+    fs.mkdirSync(nextDirectory);
+    fs.writeFileSync(path.join(nextDirectory, 'LCSC.IntLib'), candidate, { flag: 'wx' });
+
+    const backupSch = path.join(work, 'previous-0.SchLib');
+    fs.copyFileSync(consolidatedSources[0], backupSch);
+    await migrateRegistration(statusFile);
+    let switched = false;
+    try {
+      atomicWrite(consolidatedSources[0], fs.readFileSync(stagedSch));
+      retarget(nextDirectory);
+      switched = true;
+      await refreshStable(statusFile, components.size, '', true);
+    } catch (error) {
+      atomicWrite(consolidatedSources[0], fs.readFileSync(backupSch));
+      if (switched) {
+        retarget(path.dirname(intLib));
+        await refreshStable(statusFile, previous.size, '', true);
+      }
+      throw error;
+    }
+    log(`REMOVED ${code} (${components.size} components remaining)`);
+    pruneRevisions();
+  } finally {
+    releaseLock(lock, lockFile);
   }
 }
 
@@ -645,7 +815,7 @@ async function place(code) {
   if (!part) throw new Error(`${code} is not in the current LCSC.IntLib`);
   const control = path.join(queue, 'place.control');
   const lockPath = path.join(queue, 'place.lock');
-  const lock = fs.openSync(lockPath, 'wx');
+  const lock = acquireLock(lockPath);
   const status = path.join(queue, `place-${process.pid}.status`);
   try {
     atomicWrite(control, `\uFEFF[Place]\r\nLibrary=${file}\r\nSymbol=${part.name}\r\nStatus=${status}\r\n`);
@@ -665,31 +835,28 @@ async function place(code) {
     fs.rmSync(control, { force: true });
     fs.rmSync(status, { force: true });
     fs.rmSync(status + '.active', { force: true });
-    fs.closeSync(lock);
-    fs.unlinkSync(lockPath);
+    releaseLock(lock, lockPath);
   }
 }
 
 async function main() {
   if (process.argv[2] === '--consolidate') {
-    const lock = fs.openSync(lockFile, 'wx');
+    const lock = acquireLock(lockFile);
     try {
       await update(null, 'consolidated library');
     } finally {
-      fs.closeSync(lock);
-      fs.unlinkSync(lockFile);
+      releaseLock(lock, lockFile);
     }
     return;
   }
   if (process.argv[2] === '--migrate-registration') {
-    const lock = fs.openSync(lockFile, 'wx');
+    const lock = acquireLock(lockFile);
     try {
       const work = fs.mkdtempSync(path.join(library, '.intlib-builds', 'registration-'));
       await migrateRegistration(path.join(work, 'compile.status'));
       await refreshStable(path.join(work, 'compile.status'), crossReferences(activeLibrary()).components.size);
     } finally {
-      fs.closeSync(lock);
-      fs.unlinkSync(lockFile);
+      releaseLock(lock, lockFile);
     }
     if (!jobNames().length) return;
   }
@@ -709,15 +876,18 @@ async function main() {
     await place(process.argv[3]);
     return;
   }
+  if (process.argv[2] === '--remove') {
+    await removePart(process.argv[3]);
+    return;
+  }
   if (process.argv[2] === '--rebuild-existing') {
     const name = process.argv[3];
     if (!/^[\da-f-]{36}\.ini\.done$/i.test(name)) throw new Error('A completed request is required');
-    const lock = fs.openSync(lockFile, 'wx');
+    const lock = acquireLock(lockFile);
     try {
       await update(path.join(queue, name), 'rebuild-existing', { rebuildExisting: true });
     } finally {
-      fs.closeSync(lock);
-      fs.unlinkSync(lockFile);
+      releaseLock(lock, lockFile);
     }
     if (!jobNames().length) return;
   }
@@ -725,26 +895,24 @@ async function main() {
     const verificationRoot = path.resolve(process.argv[3]);
     const buildRoot = path.join(library, '.intlib-builds') + path.sep;
     if (!verificationRoot.startsWith(buildRoot)) throw new Error('Verification input must be in the library build folder');
-    const lock = fs.openSync(lockFile, 'wx');
+    const lock = acquireLock(lockFile);
     try {
       await update(path.join(verificationRoot, 'verification.ini'), 'verification', { verificationRoot });
     } finally {
-      fs.closeSync(lock);
-      fs.unlinkSync(lockFile);
+      releaseLock(lock, lockFile);
     }
     if (!jobNames().length) return;
   }
   for (;;) {
     let lock;
     try {
-      lock = fs.openSync(lockFile, 'wx');
+      lock = acquireLock(lockFile);
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
       // The active worker drains all queued requests before releasing the lock.
       return;
     }
     try {
-      fs.writeFileSync(lock, String(process.pid));
       for (let names = jobNames(); names.length; names = jobNames()) {
         for (const name of names) {
           const file = path.join(queue, name);
@@ -758,15 +926,18 @@ async function main() {
         }
       }
     } finally {
-      fs.closeSync(lock);
-      fs.unlinkSync(lockFile);
+      releaseLock(lock, lockFile);
     }
     if (!jobNames().length) return;
   }
 }
 
-main().catch(error => {
-  log(`WORKER FAILED: ${error.message}`);
-  console.error(error.message);
-  process.exitCode = 1;
-});
+if (require.main === module) {
+  main().catch(error => {
+    log(`WORKER FAILED: ${error.message}`);
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+} else {
+  module.exports = { acquireLock, releaseLock, isProcessAlive };
+}

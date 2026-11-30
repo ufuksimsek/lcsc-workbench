@@ -80,6 +80,7 @@ var
     PreviousDocument: IDocument;
     PreviousView: IServerDocument;
     Project: IProject;
+    OutputFile: String;
 begin
     Result := 'Altium could not open the staged library project.';
     Workspace := GetWorkspace;
@@ -88,11 +89,13 @@ begin
     PreviousView := nil;
     if (PreviousDocument <> nil) and (Client <> nil) then
         PreviousView := Client.GetDocumentByPath(PreviousDocument.DM_FullPath);
+    OutputFile := ExtractFilePath(ProjectFile) + 'Project Outputs for LCSC\LCSC.IntLib';
+    if FileExists(OutputFile) then DeleteFile(OutputFile);
     Project := Workspace.DM_OpenProject(ProjectFile, True);
     if Project = nil then Exit;
     try
         Result := 'Altium could not compile the staged library project.';
-        if Project.DM_Compile then Result := 'OK';
+        if Project.DM_Compile or FileExists(OutputFile) then Result := 'OK';
     finally
         Workspace.DM_CloseProject(ProjectFile);
         if PreviousView <> nil then Client.ShowDocument(PreviousView);

@@ -16,13 +16,14 @@ internal sealed class WorkbenchForm : ServerPanelForm
     private const string Origin = "https://workbench.local";
     private static readonly string Folder = Path.GetDirectoryName(typeof(WorkbenchForm).Assembly.Location)!;
     private static readonly HashSet<string> Actions = [
-        "summary", "settings", "installed", "keys", "search", "facet", "live", "photos", "model3d", "add", "place", "refresh"
+        "summary", "settings", "installed", "keys", "search", "facet", "live", "photos", "model3d", "add", "place", "remove", "refresh"
     ];
     private readonly WebView2 browser = new() { Dock = DockStyle.Fill };
     private readonly Label status = new() {
         Dock = DockStyle.Fill, TextAlign = System.Drawing.ContentAlignment.MiddleCenter,
         Text = "Opening LCSC Workbench…", ForeColor = System.Drawing.Color.Gainsboro
     };
+    private static readonly object LogGate = new();
     private Process? backend;
     private bool initialized;
 
@@ -104,6 +105,19 @@ internal sealed class WorkbenchForm : ServerPanelForm
             if (action == "openLibraryProject")
             {
                 OpenLibraryProject();
+                browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { id, result = true }));
+                return;
+            }
+            if (action == "openFolder")
+            {
+                var data = envelope.GetProperty("data");
+                var folder = data.GetProperty("path").GetString() ?? "";
+                if (File.Exists(folder)) folder = Path.GetDirectoryName(folder) ?? "";
+                while (folder.Length > 0 && !Directory.Exists(folder))
+                    folder = Path.GetDirectoryName(folder) ?? "";
+                if (folder.Length == 0 || !Directory.Exists(folder))
+                    throw new DirectoryNotFoundException("The selected folder does not exist yet.");
+                Process.Start(new ProcessStartInfo("explorer.exe", $"\"{folder}\"") { UseShellExecute = true });
                 browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { id, result = true }));
                 return;
             }
@@ -212,13 +226,31 @@ internal sealed class WorkbenchForm : ServerPanelForm
         process.OutputDataReceived += (_, line) => {
             if (line.Data is { } output) Deliver(process, output);
         };
-        process.ErrorDataReceived += (_, _) => { };
+        var logFile = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(script)!)!, "backend.log");
+        process.ErrorDataReceived += (_, line) => {
+            if (line.Data is { Length: > 0 } err) AppendLog(logFile, err);
+        };
         process.Exited += (_, _) => Deliver(process,
-            "{\"fatal\":\"The catalog connection closed. Try again.\"}");
+            "{\"fatal\":\"The catalog connection closed. Check backend.log in the Workbench data folder and try again.\"}");
         backend = process;
         if (!process.Start()) throw new InvalidOperationException("Could not start the catalog backend.");
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
+    }
+
+    private static void AppendLog(string logFile, string line)
+    {
+        lock (LogGate)
+        {
+            try
+            {
+                if (File.Exists(logFile) && new FileInfo(logFile).Length > 131_072)
+                    File.Move(logFile, logFile + ".1", overwrite: true);
+                File.AppendAllText(logFile, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] {line}{Environment.NewLine}", Encoding.UTF8);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 
     private void Deliver(Process from, string json)

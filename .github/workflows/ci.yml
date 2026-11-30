@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run Python unit tests
+        run: python -X utf8 -m unittest discover -s tests/python -v
+
+      - name: Verify sample catalog generation
+        run: python -X utf8 backend/sample_catalog.py artifacts/sample-catalog.sqlite
+
+      - name: Install library bridge dependencies
+        run: npm ci --prefix integration/Library/StandardPassives --ignore-scripts --no-audit --no-fund
+
+      - name: Run Node bridge unit tests
+        run: node --test tests/node/*.test.cjs
+
+      - name: Verify 3D preview bundle builds
+        shell: pwsh
+        run: |
+          npm ci --prefix panel/preview3d --no-audit --no-fund
+          npm exec --prefix panel/preview3d -- esbuild panel/preview3d/viewer.mjs --bundle --minify --format=esm --outfile=artifacts/viewer.js

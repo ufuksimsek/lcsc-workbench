@@ -11,6 +11,7 @@ from xml.etree import ElementTree
 import catalog
 
 SVG = "{http://www.w3.org/2000/svg}"
+SVG_SHAPES = {SVG + tag for tag in ("path", "rect", "circle", "ellipse", "line", "polyline", "polygon")}
 MAX_DRAWING_BYTES = 768_000
 
 
@@ -31,6 +32,8 @@ def drawing_image(markup):
         return None
     if any(node.tag in {SVG + "script", SVG + "foreignObject"} for node in root.iter()):
         return None
+    if not any(node.tag in SVG_SHAPES for node in root.iter()):
+        return None
     return "data:image/svg+xml;base64," + base64.b64encode(raw).decode("ascii")
 
 
@@ -41,18 +44,23 @@ def drawings(code):
     api = f"https://easyeda.com/api/products/{code}/svgs"
     payload = json.loads(catalog.download(api, limit=4_000_000))
     records = payload.get("result")
-    result = {"symbol": None, "footprint": None}
+    symbols = []
+    footprint = None
     if not isinstance(records, list):
         if payload.get("success"):
-            return result
+            return {"symbol": None, "symbols": [], "footprint": None}
         raise RuntimeError("Could not load the EasyEDA drawings.")
     for record in records:
         if not isinstance(record, dict):
             continue
-        key = {2: "symbol", 4: "footprint"}.get(record.get("docType"))
-        if key and not result[key]:
-            result[key] = drawing_image(record.get("svg"))
-    return result
+        doc_type = record.get("docType")
+        if doc_type in (2, 6):
+            image = drawing_image(record.get("svg"))
+            if image:
+                symbols.append(image)
+        elif doc_type == 4 and not footprint:
+            footprint = drawing_image(record.get("svg"))
+    return {"symbol": symbols[0] if symbols else None, "symbols": symbols, "footprint": footprint}
 
 
 @lru_cache(maxsize=4)
