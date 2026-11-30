@@ -1,0 +1,71 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)] [string]$OutputDirectory,
+    [string]$Dotnet = 'dotnet.exe',
+    [string]$Python = 'python.exe',
+    [string]$AltiumSystemDir = (Join-Path $env:ProgramFiles 'Altium\AD26\System')
+)
+$ErrorActionPreference = 'Stop'
+$OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
+$package = Join-Path $OutputDirectory 'LCSC-Workbench-v0.1.14-beta'
+$archive = "$package.zip"
+if ((Test-Path -LiteralPath $package) -or (Test-Path -LiteralPath $archive)) {
+    throw 'Choose an output directory that does not already contain this version.'
+}
+foreach ($dll in 'Altium.SDK.dll','Altium.SDK.Interfaces.dll','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll') {
+    if (!(Test-Path -LiteralPath (Join-Path $AltiumSystemDir $dll) -PathType Leaf)) {
+        throw "Missing build reference: $dll"
+    }
+}
+$build = Join-Path $OutputDirectory '.build'
+$intermediate = Join-Path $build 'obj'
+$compiled = Join-Path $build 'bin'
+$project = Join-Path $PSScriptRoot 'panel\WorkbenchPanel.csproj'
+New-Item -ItemType Directory -Path $build -Force | Out-Null
+& $Dotnet build $project -c Release -o $compiled "-p:AltiumSystemDir=$AltiumSystemDir" "-p:BaseIntermediateOutputPath=$intermediate/" -p:DebugType=None -p:DebugSymbols=false -nologo
+if ($LASTEXITCODE -ne 0) { throw 'Extension build failed.' }
+
+$extension = Join-Path $package 'extension'
+New-Item -ItemType Directory -Path $extension,"$package\backend","$package\integration\altium-bridge","$package\integration\Library\StandardPassives" | Out-Null
+foreach ($file in 'LCSCWorkbenchPanel.dll','LCSCWorkbenchPanel.deps.json','LCSCWorkbenchPanel.ins','ui') {
+    Copy-Item -LiteralPath (Join-Path $compiled $file) -Destination $extension -Recurse
+}
+$preview = Join-Path $PSScriptRoot 'panel\preview3d'
+$previewOut = Join-Path $extension 'ui\preview3d'
+& npm.cmd ci --prefix $preview --no-audit --no-fund
+if ($LASTEXITCODE -ne 0) { throw 'Could not install preview build dependencies.' }
+New-Item -ItemType Directory -Path $previewOut | Out-Null
+& npm.cmd exec --prefix $preview -- esbuild (Join-Path $preview 'viewer.mjs') --bundle --minify --format=esm "--outfile=$previewOut\viewer.js"
+if ($LASTEXITCODE -ne 0) { throw '3D preview build failed.' }
+Copy-Item -LiteralPath (Join-Path $preview 'step-worker.js') -Destination $previewOut
+$occt = Join-Path $preview 'node_modules\occt-import-js\dist'
+foreach ($file in 'occt-import-js.js','occt-import-js.wasm','license.occt-import-js.txt','license.occt.txt') {
+    Copy-Item -LiteralPath (Join-Path $occt $file) -Destination $previewOut
+}
+Copy-Item -LiteralPath (Join-Path $preview 'node_modules\three\LICENSE') -Destination (Join-Path $previewOut 'license.three.txt')
+foreach ($family in 'Resistor - Chip','Capacitor - MLCC') {
+    $source = Join-Path $PSScriptRoot "footprints\$family"
+    $assets = @(Get-ChildItem -LiteralPath $source -File -Filter '*.PcbLib')
+    if ($assets.Count -ne 8) { throw "Expected eight Workbench footprint files in $source." }
+    $destination = Join-Path $extension "footprints\$family"
+    New-Item -ItemType Directory -Path $destination -Force | Out-Null
+    $assets | Copy-Item -Destination $destination
+}
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'footprints\README.md') -Destination (Join-Path $extension 'footprints')
+foreach ($file in 'README.md','USAGE.txt','THIRD-PARTY.md','LICENSE','Install.ps1','registration.xml','WorkbenchLauncher.rcs') {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $package
+}
+Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'backend') -File -Filter '*.py' |
+    Copy-Item -Destination "$package\backend"
+foreach ($file in 'CHANGES.md','altium-bridge\WorkbenchHost.pas','altium-bridge\WorkbenchHost.PrjScr',
+    'Library\StandardPassives\package.json','Library\StandardPassives\package-lock.json',
+    'Library\StandardPassives\update-intlib.cjs','Library\StandardPassives\standardize-passive.cjs','Library\StandardPassives\merge-libraries.cjs',
+    'Library\StandardPassives\retarget-junction.ps1') {
+    Copy-Item -LiteralPath (Join-Path "$PSScriptRoot\integration" $file) -Destination (Join-Path "$package\integration" $file)
+}
+& $Python -X utf8 (Join-Path $PSScriptRoot 'backend\sample_catalog.py') (Join-Path $package 'sample-catalog.sqlite')
+if ($LASTEXITCODE -ne 0) { throw 'Sample catalog build failed.' }
+Compress-Archive -LiteralPath $package -DestinationPath $archive
+(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($archive) |
+    Set-Content -LiteralPath "$archive.sha256" -Encoding ascii
+Write-Host "Built $archive"

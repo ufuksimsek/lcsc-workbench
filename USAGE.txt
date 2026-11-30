@@ -1,0 +1,88 @@
+LCSC Workbench for Altium Designer
+
+Select LCSC Workbench next to Help in Altium's main menu.
+Press Ctrl+F to focus the search field.
+
+CAD preview
+  Select 3D to load an interactive model. Drag to rotate and scroll to
+  zoom. Parts in LCSC.IntLib use saved source PcbLib models. Other parts
+  use the linked EasyEDA model when available.
+
+Library project
+  Select Edit Library to open the Workbench source LCSC.LibPkg
+  in Altium after importing the first part. LCSC.SchLib and LCSC.PcbLib
+  documents are available in the Projects panel. Edit and save
+  LCSC.SchLib for schematic symbols or LCSC.PcbLib for footprints and
+  3D bodies.
+  Workbench builds and applies the integrated library in the background.
+  Workbench's Place waits for saved changes before starting placement.
+  When using Altium's Components panel, wait for "Library changes
+  applied to LCSC.IntLib" before placing.
+
+Settings
+  Choose the output folder before importing the first part. The compiled
+  library path is shown in Settings. Workbench uses its included footprints
+  for supported chip resistors and MLCCs. A custom folder in Settings is
+  optional. Changes to footprints apply to future imports.
+
+Catalog
+  Search by LCSC code, manufacturer part number, description, or
+  specification name and value.
+  Browse categories and filter Basic, Preferred, and Extended parts.
+  Common categories show recommended filters directly in the toolbar.
+  Select a filter to search and pick its values. Use All Filters for
+  additional parameters.
+  Numeric filters accept inclusive Min and Max limits. For example,
+  set Tolerance Max to 1% and Power Rating Min to 100 mW (or 0.1 W).
+  Use Basic only to exclude Preferred and Extended parts.
+  Each category remembers its search text, Basic only setting, last
+  subcategory and applied filters.
+  Clear Filters resets those settings for the active category and
+  its subcategories. Other categories keep their saved filters.
+  The catalog lists parts with one or more units in stock at the time
+  of the snapshot. Selecting a part checks live stock and pricing.
+  Select a part to see its Product Specifications. When results and
+  details are side by side, drag the divider to resize the detail
+  pane. Workbench remembers the width. Double-click the divider to
+  restore the default.
+
+  Use the arrows to browse product photos. For parts outside the
+  library, the CAD preview shows the EasyEDA symbol and footprint.
+  Click a drawing to enlarge it. The Datasheet button appears when a
+  link is available.
+
+  Refresh catalog shows the estimated download size, recommended free
+  disk space, and available space. After confirmation, Workbench
+  downloads the full JLCParts archive and builds a new SQLite catalog.
+  The current catalog remains available until the new one is verified.
+
+Library and placement
+  Add to Library adds the symbol to LCSC.SchLib and its footprint to
+  LCSC.PcbLib. Workbench builds and applies LCSC.IntLib. Add to Library
+  and Place also starts placement once the library update succeeds.
+  Save and close any open LCSC.SchLib or LCSC.PcbLib editor tabs before
+  adding a new part.
+  Open a SchDoc in Altium for placement. Click the schematic to place
+  the part or press Esc to exit.
+
+  Select the LCSC.IntLib tab to browse existing parts. These parts
+  have a Place button.
+
+  Right-click a catalog part and select Show in Category to open its
+  category at the selected part. Existing parts show Place in the same menu.
+
+  Supported chip resistors and MLCCs are added as schematic symbols
+  linked to a shared PCB footprint. The bridge preserves existing
+  library parts and models. If a passive needs a standard footprint
+  and no match exists, Workbench reports it and stops the import.
+
+Integration
+  The panel uses Python for catalog queries and the Workbench host bridge
+  for LCSC.IntLib updates. Library integration needs Node.js and the
+  separately distributed npnp CLI.
+  LCSC_WORKBENCH_BRIDGE_ROOT overrides the Workbench integration workspace.
+  LCSC_STANDARD_FOOTPRINTS overrides the shared footprint directory.
+
+Support
+  Open Settings and select Support & Feedback. Include your Altium and
+  Workbench versions, the LCSC code, and the error message.

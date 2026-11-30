@@ -1,0 +1,10 @@
+PL LCSCWorkbenchBetaLauncher Command='LCSCWorkbenchPanel:ShowPanel' Caption='LCSC Workbench' Description='Open LCSC Workbench' DefaultChecked=0  End
+Insertion _LCSCWorkbenchBetaLauncherNoDocument TargetID='MNNoDocument' InsertType='After' RefID0='MNNoDocument_Help'
+    Link _LCSCWorkbenchBetaLinkNoDocument PLID='LCSCWorkbenchBetaLauncher'      End
+End
+Insertion _LCSCWorkbenchBetaLauncherSch TargetID='MNSchematicMenu' InsertType='After' RefID0='MNSchematic_Help10'
+    Link _LCSCWorkbenchBetaLinkSch PLID='LCSCWorkbenchBetaLauncher'      End
+End
+Insertion _LCSCWorkbenchBetaLauncherPCB TargetID='MNPCBMenu' InsertType='After' RefID0='MNPCB_Help10'
+    Link _LCSCWorkbenchBetaLinkPCB PLID='LCSCWorkbenchBetaLauncher'      End
+End

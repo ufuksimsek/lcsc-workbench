@@ -1,0 +1,268 @@
+const fs = require('node:fs');
+const { basename } = require('node:path');
+const CFB = require('cfb');
+
+const empty = Buffer.alloc(0);
+const fold = value => value.toUpperCase();
+const indexFields = /^(?:LIBREF|COMPDESCR|PARTCOUNT|SECTIONKEY)(\d+)$/i;
+const stream = (file, name) => CFB.find(file, '/' + name)?.content ?? empty;
+
+function uint(value) {
+  const data = Buffer.alloc(4);
+  data.writeUInt32LE(value);
+  return data;
+}
+
+function frame(data) {
+  return Buffer.concat([uint(data.length), data]);
+}
+
+function textFrame(text) {
+  return frame(Buffer.from(text + '\0', 'latin1'));
+}
+
+function records(data, mask = 0xffffffff) {
+  const result = [];
+  for (let offset = 0; offset < data.length;) {
+    const size = data.readUInt32LE(offset) & mask;
+    const end = offset + 4 + size;
+    if (end > data.length || size < 1) throw new Error('Invalid Altium library record length');
+    result.push(data.subarray(offset, end));
+    offset = end;
+  }
+  return result;
+}
+
+function pascal(name) {
+  const bytes = Buffer.from(name, 'latin1');
+  if (bytes.length > 255) throw new Error('Altium library name exceeds 255 bytes');
+  return frame(Buffer.concat([Buffer.from([bytes.length]), bytes]));
+}
+
+function fromPascal(record) {
+  if (record.length < 5 || record[4] > record.length - 5) throw new Error('Invalid Altium library name');
+  return record.toString('latin1', 5, 5 + record[4]);
+}
+
+function parameters(record) {
+  return record.toString('latin1', 4).replace(/\0$/, '').split('|').filter(Boolean);
+}
+
+function schematicAliases(file) {
+  const fields = parameters(stream(file, 'SectionKeys'));
+  const result = new Map();
+  for (const field of fields) {
+    const match = /^LIBREF(\d+)=(.*)$/i.exec(field);
+    if (match) result.set(match[2], parameter(fields, 'SectionKey' + match[1]));
+  }
+  return result;
+}
+
+function parameter(fields, key) {
+  const prefix = fold(key) + '=';
+  return fields.find(field => fold(field).startsWith(prefix))?.slice(prefix.length);
+}
+
+function setStream(file, name, data) {
+  const existing = CFB.find(file, '/' + name);
+  if (existing) {
+    existing.content = data;
+    existing.size = data.length;
+  } else {
+    CFB.utils.cfb_add(file, name, data, { unsafe: true });
+  }
+}
+
+function read(filename) {
+  return CFB.read(filename, { type: 'file' });
+}
+
+function subtree(file, key) {
+  const prefix = file.FullPaths[0] + key + '/';
+  const children = new Map();
+  file.FullPaths.forEach((name, index) => {
+    if (fold(name).startsWith(fold(prefix)) && file.FileIndex[index].type === 2) {
+      children.set(name.slice(prefix.length), file.FileIndex[index].content ?? empty);
+    }
+  });
+  if (!children.has('Data')) throw new Error('Missing component stream for ' + key);
+  return children;
+}
+
+function allocateKey(requested, used) {
+  let key = requested;
+  for (let suffix = 1; used.has(fold(key)); suffix++) {
+    const tail = '_' + suffix;
+    key = requested.slice(0, 31 - tail.length) + tail;
+  }
+  used.add(fold(key));
+  return key;
+}
+
+function rootKeys(file) {
+  return new Set(file.FullPaths.slice(1).filter(name => name && name !== '/')
+    .map(name => fold(name.slice(file.FullPaths[0].length).split('/', 1)[0])));
+}
+
+function pcbLink(data) {
+  return Buffer.concat(records(data, 0xffffff).map(record => {
+    if (record[3] || !/^\|RECORD=45\|/i.test(record.toString('latin1', 4))) return record;
+    const fields = parameters(record);
+    if (fold(parameter(fields, 'ModelType') || '') !== 'PCBLIB') return record;
+    const text = record.toString('latin1', 4);
+    const updated = text.replace(/(\|(?:%UTF8%)?MODELDATAFILEENTITY\d+=)[^|\0]*/gi, '$1LCSC.PcbLib');
+    return updated === text ? record : frame(Buffer.from(updated, 'latin1'));
+  }));
+}
+
+function schematicLibrary(files, output) {
+  const base = read(files[0]);
+  const used = rootKeys(base);
+  const components = new Map();
+  let commonHeader, fonts, hasBinaryIndex;
+  let weight = 1;
+  for (const [fileIndex, filename] of files.entries()) {
+    const file = fileIndex === 0 ? base : read(filename);
+    const isMergedSource = fileIndex === 0 && fold(basename(filename)) === 'LCSC.SCHLIB';
+    const header = stream(file, 'FileHeader');
+    const end = 4 + header.readUInt32LE(0);
+    if (end > header.length) throw new Error('Invalid schematic library header in ' + basename(filename));
+    const fields = parameters(header.subarray(0, end));
+    const count = Number(parameter(fields, 'CompCount'));
+    const aliases = schematicAliases(file);
+    const fontTable = fields.filter(field => /^(?:FONTIDCOUNT|FONTNAME\d+|SIZE\d+|BOLD\d+|ITALIC\d+|UNDERLINE\d+|STRIKEOUT\d+|ROTATION\d+|CHARSET\d+)=/i.test(field))
+      .map(field => field.replace(/^[^=]+/, fold)).sort().join('|');
+    if (fileIndex === 0) {
+      commonHeader = fields.filter(field => !indexFields.test(field.split('=')[0]) &&
+        !/^(COMPCOUNT|WEIGHT|%UTF8%COMPDESCR\d+)=/i.test(field));
+      fonts = fontTable;
+      hasBinaryIndex = end < header.length;
+    } else if (fonts !== fontTable || !stream(file, 'Storage').equals(stream(base, 'Storage')) ||
+      !stream(file, 'LibAdditional').equals(stream(base, 'LibAdditional'))) {
+      throw new Error('Schematic libraries have different shared fonts, icons, or metadata');
+    }
+    if (!Number.isInteger(count) || count < 1 || count > file.FullPaths.length) {
+      throw new Error('Invalid component count in ' + basename(filename));
+    }
+    // Altium may write only the textual FileHeader index when an editor saves the library.
+    const binaryIndex = header.subarray(end);
+    const names = binaryIndex.length ? records(binaryIndex.subarray(4)).map(fromPascal) :
+      Array.from({ length: count }, (_, index) => parameter(fields, 'LibRef' + index));
+    if (names.length !== count || names.some(name => !name) ||
+        (binaryIndex.length && (binaryIndex.length < 4 || binaryIndex.readUInt32LE(0) !== count))) {
+      throw new Error('Invalid schematic library index in ' + basename(filename));
+    }
+    weight += Math.max(0, (Number(parameter(fields, 'Weight')) || 1) - 1);
+    for (let index = 0; index < count; index++) {
+      const name = names[index];
+      if (components.has(fold(name))) throw new Error('Duplicate schematic symbol ' + name);
+      const sourceKey = aliases.get(name) || name.replace(/[\\/]/g, '_').slice(0, 31);
+      const targetKey = fileIndex === 0 ? sourceKey : allocateKey(sourceKey, used);
+      const children = subtree(file, sourceKey);
+      for (const [child, data] of children) {
+        setStream(base, targetKey + '/' + child, child === 'Data' && !isMergedSource ? pcbLink(data) : data);
+      }
+      const suffix = new RegExp('^(?:%UTF8%)?(?:LibRef|CompDescr|PartCount)' + index + '=', 'i');
+      const rowFields = fields.filter(field => suffix.test(field)).map(field =>
+        header.includes(Buffer.from('|' + field + '|||', 'latin1')) ? field + '||' : field);
+      components.set(fold(name), { name, targetKey, fields: rowFields });
+    }
+  }
+  const rows = [...components.values()];
+  const fields = rows.flatMap((row, index) => row.fields.map(field =>
+    field.replace(/\d+=/, index + '=')));
+  const aliases = rows.filter(row => row.name !== row.targetKey);
+  setStream(base, 'FileHeader', Buffer.concat([
+    textFrame('|' + [...commonHeader, 'WEIGHT=' + weight, 'COMPCOUNT=' + rows.length, ...fields].join('|')),
+    ...(hasBinaryIndex ? [uint(rows.length), ...rows.map(row => pascal(row.name))] : []),
+  ]));
+  if (aliases.length || stream(base, 'SectionKeys').length) {
+    setStream(base, 'SectionKeys', textFrame('|KeyCount=' + aliases.length +
+      aliases.map((row, index) => '|LibRef' + index + '=' + row.name + '|SectionKey' + index + '=' + row.targetKey).join('')));
+  }
+  CFB.writeFile(base, output);
+}
+
+function pcbIndex(file) {
+  const data = stream(file, 'Library/Data');
+  const end = 4 + data.readUInt32LE(0);
+  const names = records(data.subarray(end + 4)).map(fromPascal);
+  if (names.length !== data.readUInt32LE(end)) throw new Error('Invalid PCB library index');
+  const sectionKeys = stream(file, 'SectionKeys');
+  const entries = sectionKeys.length ? records(sectionKeys.subarray(4)).map(fromPascal) : [];
+  if (sectionKeys.length && entries.length !== sectionKeys.readUInt32LE(0) * 2) throw new Error('Invalid PCB section keys');
+  const aliases = new Map();
+  for (let index = 0; index < entries.length; index += 2) aliases.set(fold(entries[index]), entries[index + 1]);
+  return { header: data.subarray(0, end), entries: names.map(name => [name, aliases.get(fold(name)) || name]) };
+}
+
+function pcbLibrary(files, output, reuseModel) {
+  const base = read(files[0]);
+  if (files.length === 1 || (files.length === 2 && reuseModel &&
+      pcbIndex(base).entries.some(([name]) => fold(name) === fold(reuseModel)))) {
+    fs.copyFileSync(files[0], output);
+    return;
+  }
+  const used = rootKeys(base);
+  const footprints = new Map();
+  const models = new Map();
+  const toc = [];
+  for (const [fileIndex, filename] of files.entries()) {
+    const file = fileIndex === 0 ? base : read(filename);
+    const { entries } = pcbIndex(file);
+    const keep = entries.filter(([name]) => {
+      if (!footprints.has(fold(name))) return true;
+      if (fileIndex === files.length - 1 && fold(reuseModel || '') === fold(name)) return false;
+      throw new Error('Duplicate PCB footprint ' + name);
+    });
+    if (!keep.length) continue;
+    for (const table of ['Textures', 'ModelsNoEmbed', 'PadViaLibrary']) {
+      const header = stream(file, 'Library/' + table + '/Header');
+      if (header.length && header.readUInt32LE(0) !== 0) throw new Error('Unsupported populated PCB table ' + table);
+    }
+    for (const key of ['Library/LayerKindMapping/Header', 'Library/LayerKindMapping/Data', 'Library/EmbeddedFonts',
+      'FileVersionInfo/Header', 'FileVersionInfo/Data']) {
+      const data = stream(file, key);
+      const original = stream(base, key);
+      if (!original.length && data.length) setStream(base, key, data);
+      else if (data.length && !data.equals(original) && !key.startsWith('FileVersionInfo/')) {
+        throw new Error('PCB libraries have incompatible shared metadata at ' + key);
+      }
+    }
+    for (const [name, key] of keep) {
+      const targetKey = fileIndex === 0 ? key : allocateKey(key, used);
+      footprints.set(fold(name), [name, targetKey]);
+      if (fileIndex !== 0) for (const [child, data] of subtree(file, key)) setStream(base, targetKey + '/' + child, data);
+    }
+    const directory = stream(file, 'Library/ComponentParamsTOC/Data');
+    if (directory.length) toc.push(directory.toString('latin1', 4).replace(/\0$/, ''));
+    const modelRecords = records(stream(file, 'Library/Models/Data'));
+    for (const [index, record] of modelRecords.entries()) {
+      const tags = parameters(record);
+      const id = fold(parameter(tags, 'ID') || '');
+      const blob = stream(file, 'Library/Models/' + index);
+      if (!id || !blob.length) throw new Error('Only embedded 3D models can be merged safely');
+      const previous = models.get(id);
+      if (previous && (!blob.equals(previous.blob) || !record.equals(previous.record))) {
+        throw new Error('Conflicting embedded PCB model ' + id);
+      }
+      if (!previous) models.set(id, { record, blob });
+    }
+  }
+  const rows = [...footprints.values()];
+  const aliases = rows.filter(([name, key]) => name !== key);
+  const assets = [...models.values()];
+  setStream(base, 'Library/Data', Buffer.concat([pcbIndex(base).header, uint(rows.length), ...rows.map(([name]) => pascal(name))]));
+  setStream(base, 'Library/Header', uint(rows.length));
+  setStream(base, 'SectionKeys', Buffer.concat([uint(aliases.length), ...aliases.flatMap(([name, key]) => [pascal(name), pascal(key)])]));
+  setStream(base, 'Library/Models/Header', uint(assets.length));
+  setStream(base, 'Library/Models/Data', Buffer.concat(assets.map(asset => asset.record)));
+  for (const [index, asset] of assets.entries()) setStream(base, 'Library/Models/' + index, asset.blob);
+  if (toc.length) {
+    setStream(base, 'Library/ComponentParamsTOC/Header', uint(1));
+    setStream(base, 'Library/ComponentParamsTOC/Data', textFrame(toc.join('')));
+  }
+  CFB.writeFile(base, output);
+}
+
+module.exports = { schematicLibrary, pcbLibrary };

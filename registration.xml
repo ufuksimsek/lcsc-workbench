@@ -1,0 +1,27 @@
+<Item HRID="LCSCWorkbenchPanel" Guid="7AFCA08D-1C4C-4369-9DAF-79519D5C47C6">
+  <Path></Path>
+  <Status>0</Status>
+  <VaultGuid></VaultGuid>
+  <CreatedBy>LCSC Workbench</CreatedBy>
+  <CategoryGuid>793A1F67-0B22-4E01-A5DE-3176A1E8C60D</CategoryGuid>
+  <CategoryName></CategoryName>
+  <ReadMe></ReadMe>
+  <Help></Help>
+  <Requirements></Requirements>
+  <Title>LCSC Workbench</Title>
+  <ShortDescription>LCSC catalog panel</ShortDescription>
+  <LongDescription></LongDescription>
+  <SmallImage></SmallImage>
+  <LargeImage></LargeImage>
+  <Version>1.0.0.0</Version>
+  <VersionGuid></VersionGuid>
+  <ReleasedDate>0</ReleasedDate>
+  <ReleaseNotes></ReleaseNotes>
+  <DateInstalled>0</DateInstalled>
+  <PlatformVersions>
+    <DXP BuildNumber="1.0.6.0"/>
+    <EDP BuildNumber="10.0.6.0"/>
+    <MaxDXP BuildNumber="0.0.0.0"/>
+    <MaxEDP BuildNumber="0.0.0.0"/>
+  </PlatformVersions>
+</Item>

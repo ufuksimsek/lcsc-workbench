@@ -1,0 +1,318 @@
+import configparser
+import ctypes
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+from catalog import CODE, FAMILY_LABELS
+
+ROOT = Path(os.environ.get("LCSC_WORKBENCH_BRIDGE_ROOT", Path(__file__).resolve().parent.parent / "integration"))
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+DEFAULT_FOOTPRINTS = Path(os.environ.get(
+    "LCSC_STANDARD_FOOTPRINTS", ROOT.parent / "footprints"
+))
+DEFAULT_PUBLICATIONS = ROOT / "Library" / "PublishedIntLib"
+SETTINGS_FILE = ROOT.parent / "library-settings.ini"
+CHIP_SIZES = {
+    "01005": "0402", "0201": "0603", "0402": "1005", "0603": "1608",
+    "0805": "2012", "1206": "3216", "1210": "3225", "2512": "6432",
+}
+PASSIVES = {"Direnç": "Resistors", "Kondansatör": "Capacitors", "Bobin": "Inductors"}
+
+
+def preferences():
+    config = configparser.ConfigParser(interpolation=None)
+    config.read(SETTINGS_FILE, encoding="utf-8-sig")
+    return config["Library"] if config.has_section("Library") else {}
+
+
+def settings():
+    saved = preferences()
+    publications = Path(saved.get("publications", DEFAULT_PUBLICATIONS))
+    library = ROOT / "Library"
+    queue = ROOT / "ipc" / "intlib-queue"
+    current = publications / "Current"
+    locked = any(os.path.lexists(path) for path in (
+        queue / "active-intlib.json", library / "LCSC.LibPkg",
+        library / "Project Outputs for LCSC" / "LCSC.IntLib", current,
+    ))
+    return {
+        "publications": str(publications),
+        "defaultPublications": str(DEFAULT_PUBLICATIONS),
+        "libraryFile": str(current / "LCSC.IntLib"),
+        "libraryLocationLocked": locked,
+        "footprints": saved.get("footprints", str(DEFAULT_FOOTPRINTS)),
+        "defaultFootprints": str(DEFAULT_FOOTPRINTS),
+    }
+
+
+def selected_directory(value, label):
+    if not isinstance(value, str) or any(ord(char) < 32 for char in value):
+        raise ValueError(f"Enter a valid {label} path.")
+    folder = Path(value.strip())
+    if not folder.is_absolute() or not folder.is_dir():
+        raise ValueError(f"Choose an existing folder for {label}.")
+    return folder.resolve(strict=True)
+
+
+def validate_publication_folder(folder):
+    if not re.fullmatch(r"[A-Za-z]:", folder.drive) or folder == Path(folder.anchor):
+        raise ValueError("Choose an empty folder on a local NTFS drive for the library.")
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    volume = ctypes.create_unicode_buffer(32768)
+    filesystem = ctypes.create_unicode_buffer(32)
+    if (not kernel.GetVolumePathNameW(str(folder), volume, len(volume))
+            or kernel.GetDriveTypeW(volume) == 4  # DRIVE_REMOTE
+            or not kernel.GetVolumeInformationW(volume, None, 0, None, None, None, filesystem, len(filesystem))
+            or filesystem.value.lower() != "ntfs" or any(folder.iterdir())):
+        raise ValueError("Choose an empty folder on a local NTFS drive for the library.")
+    try:
+        with tempfile.TemporaryFile(dir=folder):
+            pass
+    except OSError as error:
+        raise ValueError("The library output folder must be writable.") from error
+
+
+def save_settings(data):
+    current = settings()
+    queue = ROOT / "ipc" / "intlib-queue"
+    if any((queue / name).exists() for name in ("worker.lock", "place.lock")) or any(queue.glob("*.ini")):
+        raise RuntimeError("Wait for the current library operation to finish.")
+    publications = data.get("publications", current["publications"])
+    if publications != current["publications"]:
+        if current["libraryLocationLocked"]:
+            raise ValueError("The library location is fixed after the first import.")
+        if publications != current["defaultPublications"]:
+            folder = selected_directory(publications, "the library")
+            validate_publication_folder(folder)
+            publications = str(folder)
+        elif os.path.lexists(DEFAULT_PUBLICATIONS / "Current"):
+            raise ValueError("The default folder already contains a Workbench library.")
+    footprints = data.get("footprints", current["footprints"])
+    if footprints not in (current["footprints"], current["defaultFootprints"]):
+        footprints = str(selected_directory(footprints, "standard footprints"))
+    saved = {}
+    if publications != current["defaultPublications"]:
+        saved["publications"] = publications
+    if footprints != current["defaultFootprints"]:
+        saved["footprints"] = footprints
+    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    config = configparser.ConfigParser(interpolation=None)
+    config["Library"] = saved
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8-sig", dir=SETTINGS_FILE.parent,
+                                     prefix="library-settings-", suffix=".tmp", delete=False) as stream:
+        pending = Path(stream.name)
+        try:
+            config.write(stream, space_around_delimiters=False)
+            stream.close()
+            pending.replace(SETTINGS_FILE)
+        finally:
+            pending.unlink(missing_ok=True)
+    return settings()
+
+
+def standard_footprint(part):
+    family, subcategory, package = (part[key] for key in ("family", "subcategory", "package"))
+    size = CHIP_SIZES.get(package)
+    if size and subcategory == "Chip Resistor - Surface Mount":
+        folder, label, model = "Resistor - Chip", "RESISTOR - CHIP", f"RES {package}_{size}"
+    elif size and subcategory == "Multilayer Ceramic Capacitors MLCC - SMD/SMT":
+        folder, label, model = "Capacitor - MLCC", "CAPACITOR - MLCC", f"CAP {package}_{size}"
+    else:
+        raise ValueError(f"No standard PCB model is mapped for {FAMILY_LABELS.get(family, family)} · "
+                         f"{subcategory} · {package}.")
+    footprints = Path(preferences().get("footprints", DEFAULT_FOOTPRINTS))
+    library = footprints / folder / f"PCB - {label} - {model}.PCBLIB"
+    if not library.is_file():
+        raise ValueError(f"Could not find the standard PCB library for {model}.")
+    return library, model
+
+
+def integration():
+    worker = ROOT / "Library" / "StandardPassives" / "update-intlib.cjs"
+    host = ROOT / "altium-bridge"
+    settings_file = ROOT / "ipc" / "appsettings.json"
+    queue = ROOT / "ipc" / "intlib-queue"
+    node = shutil.which("node")
+    required = (worker, settings_file, host / "WorkbenchHost.PrjScr", host / "WorkbenchHost.pas")
+    if not node or not queue.is_dir() or not all(file.is_file() for file in required):
+        raise RuntimeError("Workbench library integration is not configured.")
+    settings = json.loads(settings_file.read_text(encoding="utf-8-sig"))
+    converter = Path(settings["NpnpExecutablePath"])
+    root = Path(settings["LibraryRootDirectory"])
+    if not converter.is_file() or not all((root / directory).is_dir() for directory in ("SchLib", "PcbLib")):
+        raise RuntimeError("Could not find the Altium converter or the source library folders.")
+    return Path(node), worker, queue, converter, root
+
+
+def symbol_reference(node, worker, source):
+    code = """
+        const cfb = require(process.argv[1]);
+        const lib = cfb.read(process.argv[2], {type: 'file'});
+        const data = lib.FileIndex.filter(e => e.name === 'Data');
+        if (data.length !== 1) throw Error('Expected one schematic symbol');
+        const recordSize = data[0].content.readUInt32LE(0) & 0xffffff;
+        const ref = data[0].content.subarray(4, recordSize + 4).toString('latin1')
+          .match(/\\|LIBREFERENCE=([^|\\x00]+)/i)?.[1];
+        if (!ref) throw Error('Missing schematic reference');
+        console.log(ref);
+    """
+    result = subprocess.run(
+        [str(node), "-e", code, str(worker.parent / "node_modules" / "cfb"), str(source)],
+        check=True, capture_output=True, text=True, timeout=10, creationflags=NO_WINDOW
+    )
+    return result.stdout.strip()
+
+
+def worker_command(*args):
+    node, worker, *_ = integration()
+    try:
+        result = subprocess.run(
+            [str(node), str(worker), *args], capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=145 if args[0] in {"--place", "--sync-saved-library"} else 16,
+            creationflags=NO_WINDOW,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("The Workbench library bridge did not respond in time.") from error
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip() or "Could not read LCSC.IntLib.")
+    return result.stdout
+
+
+def installed():
+    return json.loads(worker_command("--list-active"))["entries"]
+
+
+def pending_library_build():
+    if not (ROOT / "ipc" / "intlib-queue" / "active-intlib.json").is_file():
+        return None
+    library = ROOT / "Library"
+    candidates = (library / "LCSC.LibPkg", library / "LCSC.SchLib", library / "LCSC.PcbLib",
+                  library / "Project Outputs for LCSC" / "LCSC.IntLib")
+    try:
+        published = Path(preferences().get("publications", DEFAULT_PUBLICATIONS)) / "Current" / "LCSC.IntLib"
+        published_at = published.stat().st_mtime_ns
+        changes = []
+        for file in candidates:
+            try:
+                state = file.stat()
+            except FileNotFoundError:
+                continue
+            if state.st_size and state.st_mtime_ns > published_at:
+                changes.append((file, state.st_mtime_ns, state.st_size))
+        if changes:
+            return tuple(changes)
+    except (OSError, configparser.Error):
+        # Altium or the Workbench worker may be switching the output file.
+        return None
+    return None
+
+
+def apply_saved_library():
+    return json.loads(worker_command("--sync-saved-library"))["published"]
+
+
+def preview_model(code):
+    return json.loads(worker_command("--preview-model", code))
+
+
+def place_part(code):
+    worker_command("--place", code)
+    return f"{code} is ready to place. Click the schematic to place it or press Esc to exit."
+
+
+def copy_new(source, target):
+    try:
+        with target.open("xb") as destination:
+            try:
+                with source.open("rb") as stream:
+                    shutil.copyfileobj(stream, destination)
+            except Exception:
+                destination.close()
+                target.unlink(missing_ok=True)
+                raise
+    except FileExistsError:
+        if target.stat().st_size == 0:
+            raise RuntimeError(f"The source file is empty ({target.name}).") from None
+
+
+def export_sources(part, temp_dir, converter, schematic_only=False):
+    code = part["code"]
+    result = subprocess.run(
+        [str(converter), "altium", code, "-o", str(temp_dir), "--language", "en",
+         *(["--schlib"] if schematic_only else [])],
+        capture_output=True, timeout=75, creationflags=NO_WINDOW,
+    )
+    schematic = list(temp_dir.glob("*.SchLib"))
+    footprint = list(temp_dir.glob("*.PcbLib"))
+    if result.returncode or len(schematic) != 1 or len(footprint) != (0 if schematic_only else 1):
+        error = result.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(error[-450:] if error else "Could not load the EasyEDA symbol or footprint.")
+    if not all(f"__{code}" in file.stem.upper() for file in (*schematic, *footprint)):
+        raise RuntimeError("The converter returned a different LCSC part.")
+    return schematic[0], footprint[0] if footprint else None
+
+
+def add_part(part, notify=lambda _message: None, dry_run=False):
+    if not CODE.fullmatch(part["code"]):
+        raise ValueError("Invalid LCSC code.")
+    node, worker, queue, converter, root = integration()
+    code = part["code"].upper()
+    if not dry_run and code in installed():
+        return f"{code} is already in LCSC.IntLib."
+    category = PASSIVES.get(part["family"], "")
+    prefix = re.sub(r"[^A-Za-z0-9_.+-]", "_", part["mpn"]).strip(".")[:85] or code
+    basename = f"{code}_{prefix}"
+    schematic = root / "SchLib" / f"{basename}.SchLib"
+    footprint, model = standard_footprint(part) if category else (root / "PcbLib" / f"{basename}.PcbLib", "")
+
+    if dry_run or not (schematic.is_file() and footprint.is_file()):
+        notify(f"Downloading {code} {'symbol' if model else 'symbol and footprint'}…")
+        with tempfile.TemporaryDirectory(prefix="lcsc-workbench-") as temp:
+            src_sch, src_pcb = export_sources(part, Path(temp), converter, schematic_only=bool(model))
+            reference = symbol_reference(node, worker, src_sch)
+            if dry_run:
+                return f"Test import completed for {code} ({reference})."
+            # Do not mix cached artwork from another export with a newly converted file.
+            if not model and schematic.exists() != footprint.exists():
+                raise RuntimeError("A component source file is missing. The existing file was preserved.")
+            copy_new(src_sch, schematic)
+            if src_pcb is not None:
+                copy_new(src_pcb, footprint)
+    reference = symbol_reference(node, worker, schematic)
+    if not reference.upper().endswith(f"__{code}"):
+        raise RuntimeError("The source symbol has a different LCSC code.")
+
+    description = " ".join(f"{part['subcategory']} {part['description']}".split())
+    request = queue / f"{uuid.uuid4()}.ini"
+    pending = request.with_suffix(".pending")
+    pending.write_text(
+        f"[Job]\nCode={code}\nSymbol={reference}\nCategory={category}\n"
+        f"Description={description}\nPartCount=1\nSchLib={schematic}\nPcbLib={footprint}\nStandardModel={model}\n",
+        encoding="utf-8",
+    )
+    pending.rename(request)
+    notify(f"Waiting for Altium to compile {code}…")
+    process = subprocess.Popen(
+        [str(node), str(worker)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW
+    )
+    done, failed = (Path(f"{request}.{suffix}") for suffix in ("done", "failed"))
+    deadline = time.monotonic() + 140
+    while time.monotonic() < deadline:
+        if done.is_file():
+            return f"{code} is ready in LCSC.IntLib."
+        if failed.is_file():
+            lines = (queue / "updates.log").read_text(encoding="utf-8", errors="replace").splitlines()
+            detail = next((line.split(f"{request.name}: ", 1)[1] for line in reversed(lines)
+                           if f"{request.name}: " in line), "")
+            raise RuntimeError(detail or "Could not update the Altium library.")
+        if process.poll() not in (None, 0) and not (queue / "worker.lock").exists():
+            raise RuntimeError("Could not start compiling LCSC.IntLib.")
+        time.sleep(0.4)
+    raise TimeoutError("Compilation timed out. The request may still be queued.")
