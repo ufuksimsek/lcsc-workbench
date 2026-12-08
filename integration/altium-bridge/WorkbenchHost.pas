@@ -196,7 +196,8 @@ procedure ApplyWorkbenchLibrary;
 var
     Request: TMemIniFile;
     LibraryFile, RetireFile, StatusFile, Symbol, StatusText: String;
-    Count, Reload: Integer;
+    Count, Reload, Place: Integer;
+    Schematic: ISch_Document;
 begin
     if not FileExists(QueueFolder + 'compile.control') then Exit;
     Request := TMemIniFile.Create(QueueFolder + 'compile.control');
@@ -207,6 +208,7 @@ begin
         Symbol := Request.ReadString('Publish', 'Symbol', '');
         Count := Request.ReadInteger('Publish', 'Count', -1);
         Reload := Request.ReadInteger('Publish', 'Reload', 0);
+        Place := Request.ReadInteger('Publish', 'Place', 0);
     finally
         Request.Free;
     end;
@@ -215,6 +217,22 @@ begin
         StatusText := ApplyLibrary(LibraryFile, RetireFile, Symbol, Count, Reload = 1);
     except
         StatusText := 'Altium could not update the Workbench library registration.';
+    end;
+    if (StatusText = 'OK') and (Place = 1) and (Symbol <> '') then
+    begin
+        Schematic := nil;
+        if SchServer <> nil then Schematic := SchServer.GetCurrentSchDocument;
+        if (Schematic = nil) or (Schematic.ObjectID = eSchLib) then
+        begin
+            Reply(StatusFile, 'OK|PLACE_ERR:Open and select a SchDoc in Altium to place this part.');
+            Exit;
+        end;
+        ResetParameters;
+        AddStringParameter('Library', LibraryFile);
+        AddStringParameter('LibReference', Symbol);
+        Reply(StatusFile, 'OK|PLACED');
+        RunProcess('IntegratedLibrary:PlaceLibraryComponent');
+        Exit;
     end;
     Reply(StatusFile, StatusText);
 end;

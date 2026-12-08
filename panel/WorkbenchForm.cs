@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.IO;
-using System.Net.Mail;
 using System.Text;
 using System.Text.Json;
 using System.Windows.Forms;
@@ -94,14 +93,6 @@ internal sealed class WorkbenchForm : ServerPanelForm
             var envelope = doc.RootElement;
             id = envelope.GetProperty("id").GetInt32();
             var action = envelope.GetProperty("action").GetString() ?? "";
-            if (action == "supportContact")
-            {
-                var data = envelope.GetProperty("data");
-                var channel = data.TryGetProperty("channel", out var value) ? value.GetString() : null;
-                var contact = SupportContact(channel);
-                browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { id, result = contact }));
-                return;
-            }
             if (action == "openLibraryProject")
             {
                 OpenLibraryProject();
@@ -144,42 +135,6 @@ internal sealed class WorkbenchForm : ServerPanelForm
         {
             browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { id, error = error.Message }));
         }
-    }
-
-    private static object SupportContact(string? channel)
-    {
-        var file = Path.Combine(Folder, "ui", "support.json");
-        using var document = JsonDocument.Parse(File.Exists(file) ? File.ReadAllText(file) : "{}");
-        var config = document.RootElement;
-        string Read(string key) => config.TryGetProperty(key, out var value) ? value.GetString()?.Trim() ?? "" : "";
-
-        var name = Read("name");
-        var email = Read("email");
-        var emailUrl = "";
-        if (MailAddress.TryCreate(email, out var mailbox) && mailbox.Address == email)
-            emailUrl = $"mailto:{Uri.EscapeDataString(mailbox.User)}@{mailbox.Host}";
-
-        var linkedIn = "";
-        if (Uri.TryCreate(Read("linkedIn"), UriKind.Absolute, out var profile) && profile.Scheme == Uri.UriSchemeHttps &&
-            profile.IsDefaultPort && profile.UserInfo.Length == 0 && profile.Host is "www.linkedin.com" or "linkedin.com" &&
-            (profile.AbsolutePath.StartsWith("/in/", StringComparison.Ordinal) ||
-             profile.AbsolutePath.StartsWith("/company/", StringComparison.Ordinal)))
-            linkedIn = profile.AbsoluteUri;
-
-        if (channel is null) return new { name, email = emailUrl.Length > 0 ? email : "", emailUrl, linkedIn };
-        var address = channel switch { "email" => emailUrl, "linkedin" => linkedIn, _ => "" };
-        if (address.Length == 0) throw new InvalidOperationException("This support link is unavailable.");
-        try
-        {
-            Process.Start(new ProcessStartInfo(address) { UseShellExecute = true });
-        }
-        catch (System.ComponentModel.Win32Exception)
-        {
-            throw new InvalidOperationException(channel == "email"
-                ? "No email app could be opened. Copy the address into your email app."
-                : "The LinkedIn profile could not be opened.");
-        }
-        return true;
     }
 
     private static void OpenLibraryProject()

@@ -12,8 +12,8 @@ Altium Designer (C# .NET 8 Plugin: panel/Plugin.cs, panel/WorkbenchForm.cs)
         │  JSON messages over window.chrome.webview
         ▼
 Python 3.13+ Backend (backend/panel_backend.py)
-  ├── catalog.py / jlcparts.py / numeric_filters.py / category_filters.py (SQLite + FTS5)
-  ├── cad_preview.py (EasyEDA 2D SVG sanitization & 3D OBJ fetch)
+  ├── catalog.py / jlcpcb_live.py / categories.json (Live JLCPCB search + lightweight cache)
+  ├── cad_preview.py (EasyEDA 2D SVG sanitization, footprint geometry & 3D OBJ fetch)
   └── altium.py (library workflow orchestration & npnp invocation)
         │  subprocesses + queue files in %LOCALAPPDATA%\LCSCWorkbench\Beta\integration\ipc
         ▼
@@ -21,7 +21,7 @@ Node.js 20+ Library Worker (integration/Library/StandardPassives/)
   ├── normalize-export.cjs (validates & normalizes npnp 1.2.x / 3.x exports)
   ├── standardize-passive.cjs (two-pin passive symbol standardization)
   ├── merge-libraries.cjs (OLE/CFB binary SchLib & PcbLib merging)
-  ├── retarget-junction.ps1 (atomic NTFS junction swap for Current\LCSC.IntLib)
+  ├── retarget-junction.py / retarget-junction.ps1 (atomic NTFS junction swap for Current\LCSC.IntLib)
   └── update-intlib.cjs (staging, compilation trigger, validation, rollback & retention)
         │  file-based IPC via X2.exe -RScriptingSystem:RunScript(...)
         ▼

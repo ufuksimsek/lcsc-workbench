@@ -1,12 +1,10 @@
-"""Private stdio bridge from the Altium panel to the existing Workbench backend."""
+"""Private stdio bridge from the Altium panel to the live JLCPCB Workbench backend."""
 
 import json
-import sqlite3
 import sys
 import threading
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from functools import lru_cache
 from pathlib import Path
 
@@ -14,29 +12,26 @@ import altium
 import cad_preview
 import catalog
 import jlcpcb_live
-from category_filters import recommended_filters
-from numeric_filters import UNITS, parse_ranges
 
-DB = Path(__file__).resolve().parent / "data" / "catalog.sqlite"
+CACHE_FILE = Path(__file__).resolve().parent / "data" / "parts_cache.json"
 WRITE = threading.Lock()
 CHANGE = threading.Lock()
 SEARCH_LOCK = threading.Lock()
-ACTIVE_SEARCH_DB = None
+LIVE_SEARCH_GEN = 0
 PART_FIELDS = ("code", "family", "subcategory", "mpn", "maker", "package", "part_class",
                "display_value", "display_tolerance", "stock", "unit_price", "description", "specs", "image")
+
+jlcpcb_live.load_disk_cache(CACHE_FILE)
 
 
 @lru_cache(maxsize=128)
 def selected_media(code, filename):
-    archived = jlcpcb_live.cached_datasheet(code) or (catalog.archived_datasheet(DB, code) if DB.is_file() else "")
-    return catalog.product_media(code, filename, archived)
+    return catalog.product_media(code, filename, jlcpcb_live.cached_datasheet(code))
 
 
-def _sync_stock_async(rows):
-    if not rows or not DB.is_file():
-        return
-    snapshot = [{"code": r.get("code"), "stock": r.get("stock"), "unit_price": r.get("unit_price")} for r in rows]
-    threading.Thread(target=jlcpcb_live.sync_local_stock, args=(DB, snapshot), daemon=True).start()
+def _persist_cache_async(codes=None):
+    snapshot = list(codes) if codes is not None else None
+    threading.Thread(target=jlcpcb_live.save_disk_cache, args=(CACHE_FILE, snapshot), daemon=True).start()
 
 
 def send(message):
@@ -46,11 +41,11 @@ def send(message):
 
 def filters(data):
     chosen = data.get("selected", {})
-    result = {key: str(data.get(key, ""))[:250] for key in ("query", "family", "subgroup", "value", "max_tolerance")}
+    result = {key: str(data.get(key, ""))[:250] for key in ("query", "family", "subgroup")}
     result["selected"] = {key[:250]: tuple(str(value)[:1000] for value in vals[:150])
-                          for key, vals in list(chosen.items())[:30] if isinstance(vals, list)}
-    result["ranges"] = requested_ranges(data)
+                          for key, vals in list(chosen.items())[:10] if isinstance(vals, list)}
     result["basic_only"] = data.get("basicOnly") is True
+    result["in_stock_only"] = data.get("inStockOnly", True) is not False
     if data.get("onlyInstalled"):
         result["codes"] = list(altium.installed())
     elif data.get("onlyFavorites"):
@@ -60,26 +55,63 @@ def filters(data):
     return result
 
 
-def requested_ranges(data):
-    return {key[:250]: tuple(str(raw.get(bound, "")).strip()[:40] for bound in ("min", "max"))
-            for key, raw in list(data.get("ranges", {}).items())[:30] if isinstance(raw, dict)}
+def _matches_query(part, query):
+    tokens = str(query or "").split()
+    if not tokens:
+        return True
+    specs = part.get("specs") or {}
+    spec_text = " ".join(f"{k} {v}" for k, v in specs.items()) if isinstance(specs, dict) else ""
+    haystack = " ".join(
+        str(part.get(field) or "")
+        for field in ("code", "mpn", "maker", "description", "package", "display_value", "subcategory")
+    ) + " " + spec_text
+    folded = haystack.casefold()
+    return all(token.casefold() in folded for token in tokens)
+
+
+def _sort_rows(rows, sort_key, descending):
+    if sort_key == "unit_price":
+        rows.sort(
+            key=lambda r: float(r["unit_price"]) if isinstance(r.get("unit_price"), (int, float)) and r["unit_price"] > 0 else 1e18,
+            reverse=descending,
+        )
+    else:
+        rows.sort(key=lambda r: int(r.get("stock") or 0), reverse=descending)
 
 
 def existing_rows(query=""):
     installed = altium.installed()
-    with closing(sqlite3.connect(DB)) as db:
-        db.row_factory = sqlite3.Row
-        rows = {row["code"]: dict(row, specs=json.loads(row["attributes"])) for row in db.execute(
-            f"SELECT p.*, {catalog.PART_SEARCH_TEXT} AS search_text FROM parts p "
-            "WHERE code IN (SELECT value FROM json_each(?))",
-            (json.dumps(list(installed)),))}
+    codes = list(installed.keys())
+    resolved = jlcpcb_live.lookup_many(codes) if codes else {}
+    if resolved:
+        _persist_cache_async(resolved.keys())
     result = []
     for code, item in installed.items():
-        row = rows.get(code, {"code": code, "mpn": item["name"].rsplit("__", 1)[0], "stock": 0})
-        haystack = row.get("search_text") or f"{code} {row['mpn']}"
-        if all(token.casefold() in haystack.casefold() for token in query.split()):
+        row = resolved.get(code) or {
+            "code": code, "mpn": item["name"].rsplit("__", 1)[0], "stock": 0, "specs": {},
+        }
+        if _matches_query(row, query):
             result.append({key: row.get(key) for key in PART_FIELDS})
     return result
+
+
+def favorite_rows(favorite_codes, query="", *, sort="stock", descending=True, page=0):
+    resolved = jlcpcb_live.lookup_many(favorite_codes) if favorite_codes else {}
+    if resolved:
+        _persist_cache_async(resolved.keys())
+    matched = [dict(part) for part in resolved.values() if _matches_query(part, query)]
+    if matched:
+        jlcpcb_live.overlay_live_stock(matched, sort_key=None)
+    _sort_rows(matched, sort, descending)
+    total = len(matched)
+    actual_page = min(page, max(0, (total - 1) // catalog.PAGE_SIZE)) if total else 0
+    slice_rows = matched[actual_page * catalog.PAGE_SIZE:(actual_page + 1) * catalog.PAGE_SIZE]
+    return {
+        "page": actual_page,
+        "total": total,
+        "source": "live",
+        "rows": [{key: row.get(key) for key in PART_FIELDS} for row in slice_rows],
+    }
 
 
 def handle(command, data, progress):
@@ -87,23 +119,13 @@ def handle(command, data, progress):
         with CHANGE:
             return altium.save_settings(data) if data.get("save") is True else altium.settings()
     if command == "summary":
-        if data.get("refreshPlan") is True:
-            return catalog.refresh_plan(DB)
-        ready = DB.is_file()
-        if ready:
-            with CHANGE:
-                catalog.optimize_filters(DB)
-                catalog.upgrade_categories(DB)
-                catalog.upgrade_search(DB)
-                catalog.upgrade_price(DB)
-            full, total, date, groups = catalog.summary(DB)
-        else:
-            full, total, date, groups = False, 0, "—", []
-        sample = ready and catalog.is_sample(DB)
-        refreshed_at = int(DB.stat().st_mtime) if ready and not sample else None
-        summary = {"ready": ready, "sample": sample, "full": full, "total": total, "date": date,
-                   "refreshedAt": refreshed_at, "groups": groups,
-                   "familyLabels": catalog.FAMILY_LABELS, "rangeUnits": UNITS}
+        groups = catalog.load_categories()
+        summary = {
+            "ready": True,
+            "live": True,
+            "groups": groups,
+            "familyLabels": catalog.FAMILY_LABELS,
+        }
         try:
             return {**summary, "installed": altium.installed()}
         except (OSError, RuntimeError) as error:
@@ -111,111 +133,63 @@ def handle(command, data, progress):
     if command == "installed":
         return altium.installed()
     if command == "keys":
-        if data.get("validateRanges") is True:
-            parse_ranges(requested_ranges(data))
-            return True
-        if not DB.is_file():
-            return []
-        family, subgroup = str(data.get("family", "")), str(data.get("subgroup", ""))
         if data.get("recommended") is True:
-            return recommended_filters(DB, family, subgroup)
-        return catalog.facet_keys(DB, family, subgroup)
-    if command in ("search", "facet"):
+            return []
+        return catalog.FIELDS
+    if command == "facet":
         query = filters(data)
         page = max(0, min(int(data.get("page", 0)), 100_000))
-        if command == "facet":
-            if not DB.is_file():
-                return {"options": [], "more": False}
-            key, term = str(data.get("key", ""))[:250], str(data.get("term", ""))[:250]
-            options, more = catalog.facet_options(DB, key, term, page, **query)
-            return {"options": options, "more": more}
-        if data.get("onlyInstalled"):
-            if not DB.is_file():
-                return {"page": 0, "total": 0, "rows": [], "source": "local"}
-            if not any(query[key] for key in ("value", "max_tolerance", "selected", "ranges", "basic_only")):
-                rows = existing_rows(query["query"])
-                count = len(rows)
-                page = min(page, max(0, (count - 1) // catalog.PAGE_SIZE))
-                return {"page": page, "total": count, "source": "local",
-                        "rows": rows[page * catalog.PAGE_SIZE:(page + 1) * catalog.PAGE_SIZE]}
+        key, term = str(data.get("key", ""))[:250], str(data.get("term", ""))[:250]
+        options, more = jlcpcb_live.facet_options(key, term, page, **query)
+        return {"options": options, "more": more}
+    if command == "search":
+        query = filters(data)
+        page = max(0, min(int(data.get("page", 0)), 100_000))
         sort = data.get("sort", "stock")
-        if sort not in ("code", "display_value", "package", "part_class", "stock", "mpn", "unit_price"):
+        if sort not in ("stock", "unit_price"):
             sort = "stock"
-        descending = bool(data.get("descending", True))
+        descending = bool(data.get("descending", sort == "stock"))
+
+        if data.get("onlyInstalled"):
+            rows = existing_rows(query["query"])
+            count = len(rows)
+            actual_page = min(page, max(0, (count - 1) // catalog.PAGE_SIZE)) if count else 0
+            page_rows = rows[actual_page * catalog.PAGE_SIZE:(actual_page + 1) * catalog.PAGE_SIZE]
+            if page_rows:
+                jlcpcb_live.overlay_live_stock(page_rows, sort_key=None)
+            return {"page": actual_page, "total": count, "source": "live", "rows": page_rows}
+
+        if data.get("onlyFavorites"):
+            return favorite_rows(
+                query.get("codes") or [], query["query"],
+                sort=sort, descending=descending, page=page,
+            )
+
         focus_code = str(data.get("focusCode", "")).upper()
         valid_focus = focus_code if catalog.CODE.fullmatch(focus_code) else ""
-        live_mode = data.get("liveMode", True) is not False
-        live_error = ""
 
-        if live_mode and jlcpcb_live.can_search(sort=sort, focus_code=valid_focus, **query):
-            try:
-                live_page, live_total, live_rows = jlcpcb_live.search(
-                    page=page, sort=(sort, descending), **query,
-                )
-                _sync_stock_async(live_rows)
-                return {
-                    "page": live_page,
-                    "total": live_total,
-                    "source": "live",
-                    "rows": [{key: row.get(key) for key in PART_FIELDS} for row in live_rows],
-                }
-            except (OSError, ValueError, RuntimeError) as error:
-                live_error = str(error) or type(error).__name__
-                if not DB.is_file():
-                    raise RuntimeError(f"JLCPCB live search failed and no local catalog is installed. {live_error}")
-
-        if not DB.is_file():
-            return {"page": 0, "total": 0, "rows": [], "source": "local"}
-
-        my_db = None
-
-        def track_db(conn):
-            global ACTIVE_SEARCH_DB
-            nonlocal my_db
-            with SEARCH_LOCK:
-                if ACTIVE_SEARCH_DB is not None:
-                    try:
-                        ACTIVE_SEARCH_DB.interrupt()
-                    except sqlite3.Error:
-                        pass
-                ACTIVE_SEARCH_DB = my_db = conn
+        global LIVE_SEARCH_GEN
+        with SEARCH_LOCK:
+            LIVE_SEARCH_GEN += 1
+            my_gen = LIVE_SEARCH_GEN
 
         try:
-            page, total, rows = catalog.search(
-                DB, page=page, sort=(sort, descending),
-                focus_code=valid_focus,
-                on_connect=track_db, **query,
+            live_page, live_total, live_rows = jlcpcb_live.search(
+                page=page, sort=(sort, descending), focus_code=valid_focus,
+                is_cancelled=lambda: LIVE_SEARCH_GEN != my_gen, **query,
             )
-            source = "local"
-            if live_mode and not live_error and not data.get("onlyInstalled") and rows:
-                if jlcpcb_live.overlay_live_stock(rows, sort_key=sort, descending=descending):
-                    source = "local+live"
-                    _sync_stock_async(rows)
-            payload = {
-                "page": page, "total": total, "source": source,
-                "rows": [{key: row.get(key) for key in PART_FIELDS} for row in rows],
+            return {
+                "page": live_page,
+                "total": live_total,
+                "source": "live",
+                "rows": [{key: row.get(key) for key in PART_FIELDS} for row in live_rows],
             }
-            if live_error:
-                payload["liveError"] = live_error
-            return payload
-        except sqlite3.OperationalError as error:
-            if "interrupted" in str(error).lower():
-                return {"page": 0, "total": 0, "rows": [], "cancelled": True}
-            raise
-        finally:
-            with SEARCH_LOCK:
-                global ACTIVE_SEARCH_DB
-                if ACTIVE_SEARCH_DB is my_db:
-                    ACTIVE_SEARCH_DB = None
+        except jlcpcb_live.SearchCancelled:
+            return {"page": 0, "total": 0, "rows": [], "cancelled": True}
     if command == "refresh":
-        version = data.get("version")
-        if not isinstance(version, str) or not version:
-            raise ValueError("Review and confirm the download size to start the catalog refresh.")
-        with CHANGE:
-            count = catalog.refresh(DB, progress, approved_version=version)
-            selected_media.cache_clear()
-            jlcpcb_live.clear_cache()
-            return count
+        jlcpcb_live.clear_cache()
+        selected_media.cache_clear()
+        return True
     code = str(data.get("code", "")).upper()
     if not catalog.CODE.fullmatch(code):
         raise ValueError("Invalid LCSC code.")
@@ -246,25 +220,15 @@ def handle(command, data, progress):
             return altium.remove_part(code)
     if command == "add":
         with CHANGE:
-            part = jlcpcb_live.cached_part(code)
-            if part is None and DB.is_file():
-                rows = catalog.search(DB, query=code)[2]
-                part = rows[0] if rows else None
+            part = jlcpcb_live.cached_part(code) or jlcpcb_live.lookup(code)
             if part is None:
-                try:
-                    part = jlcpcb_live.lookup(code)
-                except (OSError, ValueError, RuntimeError):
-                    part = None
-            if part is None:
-                raise RuntimeError("This part was not found in the JLCPCB catalog.")
-            added = altium.add_part(part, progress, reimport=data.get("reimport") is True)
-            if data.get("placeAfterAdd") is not True:
-                return added
-            progress(f"{code} · Starting placement in Altium…")
-            try:
-                return {"message": altium.place_part(code)}
-            except (RuntimeError, OSError) as error:
-                return {"message": added, "placementError": str(error)}
+                raise RuntimeError("This part was not found on JLCPCB.")
+            _persist_cache_async([code])
+            return altium.add_part(
+                part, progress,
+                reimport=data.get("reimport") is True,
+                place_after=data.get("placeAfterAdd") is True,
+            )
     raise ValueError("Unknown panel action.")
 
 

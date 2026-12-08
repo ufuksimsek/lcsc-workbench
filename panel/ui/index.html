@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src data: https://assets.lcsc.com https://assets.szlcsc.com https://wmsc.lcsc.com; connect-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; object-src 'none'; base-uri 'none'">
   <title>LCSC Workbench</title>
-  <link rel="stylesheet" href="panel.css?v=support">
-  <script src="panel.js?v=live-jlcpcb" defer></script>
+  <link rel="stylesheet" href="panel.css?v=pcb-3">
+  <script src="panel.js?v=pcb-3" defer></script>
 </head>
 <body>
   <header class="mast">
@@ -17,7 +17,7 @@
     </nav>
     <button id="open-library-project" type="button">Edit Library</button>
     <button id="open-settings" type="button" aria-haspopup="dialog">Settings</button>
-    <button id="refresh" class="icon" type="button" title="Refresh catalog" aria-label="Refresh catalog">↻</button>
+    <button id="refresh" class="icon" type="button" title="Refresh live JLCPCB results" aria-label="Refresh live JLCPCB results">↻</button>
   </header>
   <div class="tools">
     <label class="search">
@@ -32,36 +32,32 @@
       <div class="actions filter-controls">
         <button id="filter-button" type="button">All Filters</button>
         <button id="clear-category-filters" type="button">Clear Filters</button>
+        <label class="basic-filter"><input id="in-stock-only" type="checkbox" checked>In stock only</label>
         <label class="basic-filter"><input id="basic-only" type="checkbox">Basic only</label>
         <select id="sort" aria-label="Sort results">
-          <option value="stock">Stock ↓</option><option value="unit_price">Price ↑</option>
-          <option value="code">LCSC ↑</option><option value="mpn">MPN ↑</option>
-          <option value="package">Package ↑</option><option value="display_value">Value ↑</option>
+          <option value="stock:desc">Stock ↓</option><option value="unit_price:asc">Price ↑</option>
+          <option value="unit_price:desc">Price ↓</option><option value="stock:asc">Stock ↑</option>
         </select>
       </div>
       <div id="recommended-filters" class="quick-filters" role="group" aria-label="Recommended category filters" hidden></div>
       <div id="chips" class="chips" hidden></div>
     </section>
   </div>
-  <div id="catalog-banner" class="catalog-banner" role="region" aria-label="Catalog setup" hidden>
-    <p id="catalog-banner-text"></p>
-    <button id="catalog-banner-refresh" type="button" class="primary">Download Full Catalog</button>
-  </div>
   <main id="workspace" aria-label="Catalog">
     <section id="results" class="results">
-      <div class="results-top"><strong id="count">Parts</strong><span id="snapshot">Opening catalog…</span><span id="busy" role="status"></span></div>
+      <div class="results-top"><strong id="count">Parts</strong><span id="snapshot">Live JLCPCB</span><span id="busy" role="status"></span></div>
       <div id="parts" class="parts" aria-label="Parts"></div>
     </section>
     <div id="detail-splitter" role="separator" aria-orientation="vertical" aria-label="Part details width"
          aria-controls="detail" tabindex="0" title="Drag to resize. Double-click to reset." hidden></div>
     <aside id="detail" aria-label="Part details" hidden></aside>
   </main>
+  <div id="cad-splitter" role="separator" aria-orientation="horizontal" aria-label="CAD preview height"
+       aria-controls="cad-preview" tabindex="0" title="Drag to resize. Double-click to reset." hidden></div>
   <section id="cad-preview" aria-labelledby="cad-title" hidden>
     <header class="cad-heading">
       <div><strong id="cad-title">CAD preview</strong><span id="cad-code"></span></div>
-      <div class="cad-options" role="group" aria-label="CAD preview view">
-        <button id="cad-view-2d" type="button" aria-pressed="true">2D</button>
-        <button id="cad-view-3d" type="button" aria-pressed="false">3D</button>
+      <div class="cad-options">
         <button id="datasheet" type="button" hidden>Datasheet ↗</button>
       </div>
     </header>
@@ -79,42 +75,27 @@
       </figure>
       <figure>
         <figcaption>Footprint</figcaption>
-        <button id="cad-footprint" class="cad-image board-image" type="button" aria-label="Enlarge footprint" disabled></button>
+        <div class="cad-footprint-stage">
+          <button id="cad-footprint" class="cad-image board-image" type="button" aria-label="Enlarge footprint" disabled></button>
+          <div id="cad-model" hidden>
+            <div id="cad-viewport"></div>
+            <p id="cad-model-status" role="status"></p>
+          </div>
+          <button id="cad-view-3d" class="cad-3d-btn" type="button" aria-pressed="false" title="Toggle 3D view">3D</button>
+        </div>
       </figure>
     </div>
-    <div id="cad-model" hidden>
-      <div id="cad-viewport"></div>
-      <p id="cad-model-status" role="status"></p>
-    </div>
   </section>
-  <div id="refresh-progress" class="refresh-progress" role="status" aria-live="polite" hidden>
-    <div class="refresh-progress-head">
-      <span id="refresh-progress-text">Refreshing catalog…</span>
-      <span id="refresh-progress-pct"></span>
-    </div>
-    <div class="refresh-progress-track">
-      <div id="refresh-progress-bar"></div>
-    </div>
-  </div>
   <footer>
-    <span id="status" role="status">Catalog stock</span>
+    <span id="status" role="status">Live JLCPCB stock</span>
     <div class="pages"><button id="previous" class="icon" aria-label="Previous page">‹</button><span id="page">—</span><button id="next" class="icon" aria-label="Next page">›</button></div>
   </footer>
   <div id="part-menu" role="menu" aria-label="Part actions" hidden></div>
   <dialog id="filter" aria-labelledby="filter-title">
     <section class="dialog-content">
       <header><strong id="filter-title">All Filters</strong><button id="close-filter" class="icon" aria-label="Close">×</button></header>
-      <div id="filter-range" class="range">
-        <label>Value<input id="value" placeholder="e.g. 10k" maxlength="40"></label>
-        <label>Max. tolerance (%)<input id="tolerance" placeholder="e.g. 1" maxlength="20"></label>
-      </div>
       <select id="facet-key" aria-label="Parameter"></select>
-      <div id="facet-range" class="range" hidden>
-        <label>Min<input id="facet-min" type="text" maxlength="40" autocomplete="off"></label>
-        <label>Max<input id="facet-max" type="text" maxlength="40" autocomplete="off"></label>
-      </div>
-      <p id="range-error" class="error" role="alert" hidden></p>
-      <input id="facet-query" type="search" placeholder="Search parameter values" aria-label="Search parameter values" maxlength="250">
+      <input id="facet-query" type="search" placeholder="Search filter values" aria-label="Search filter values" maxlength="250">
       <div id="facet-options" class="facet-options"></div>
       <div class="actions"><button id="facet-prev" class="icon" aria-label="Previous filter page">‹</button><span id="facet-page" role="status"></span><button id="facet-next" class="icon" aria-label="Next filter page">›</button></div>
       <div class="dialog-actions"><button id="clear-filter">Clear</button><button id="apply-filter" class="primary">Apply</button></div>
@@ -147,15 +128,6 @@
           <option value="light">Light</option>
         </select>
       </fieldset>
-      <section id="support-contact" aria-labelledby="support-title" hidden>
-        <h2 id="support-title">Support &amp; Feedback</h2>
-        <p id="support-name" hidden></p>
-        <div class="support-links">
-          <a id="support-email" hidden></a>
-          <a id="support-linkedin" hidden>LinkedIn ↗</a>
-        </div>
-        <p id="support-status" class="error" role="status" hidden></p>
-      </section>
       <p id="settings-status" role="status" hidden></p>
       <div class="dialog-actions">
         <button id="reset-settings" type="button" disabled>Reset to Defaults</button>
@@ -163,22 +135,6 @@
         <button id="save-settings" type="submit" class="primary" disabled>Save</button>
       </div>
     </form>
-  </dialog>
-  <dialog id="refresh-confirm" aria-labelledby="refresh-title" aria-describedby="refresh-description">
-    <section class="dialog-content refresh-content">
-      <header><strong id="refresh-title">Refresh catalog?</strong></header>
-      <p id="refresh-description">This downloads the full JLCParts archive and rebuilds the in-stock parts list. It may take several minutes or longer. You can keep using the current catalog until the new one is verified.</p>
-      <dl id="refresh-sizes" hidden>
-        <div><dt>Estimated download</dt><dd id="refresh-download"></dd></div>
-        <div><dt>Recommended free disk space</dt><dd id="refresh-recommended"></dd></div>
-        <div><dt>Available disk space</dt><dd id="refresh-free"></dd></div>
-      </dl>
-      <p id="refresh-plan-status" role="status"></p>
-      <div class="dialog-actions">
-        <button id="refresh-cancel" type="button" autofocus>Cancel</button>
-        <button id="refresh-start" type="button" class="primary" disabled>Download and refresh</button>
-      </div>
-    </section>
   </dialog>
   <dialog id="cad-zoom" aria-labelledby="cad-zoom-title">
     <section class="zoom-content">

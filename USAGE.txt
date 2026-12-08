@@ -93,5 +93,5 @@ Integration
   LCSC_STANDARD_FOOTPRINTS overrides the shared footprint directory.
 
 Support
-  Open Settings and select Support & Feedback. Include your Altium and
-  Workbench versions, the LCSC code, and the error message.
+  Open a GitHub Issue on the project repository and include your Altium
+  and Workbench versions, the LCSC code, and the error message.

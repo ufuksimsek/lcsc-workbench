@@ -16,6 +16,7 @@ const detail = $("detail");
 const splitter = $("detail-splitter");
 const widthKey = "workbench.detailWidth";
 const themeKey = "workbench.theme";
+const inStockKey = "workbench.inStockOnly.v1";
 const favoritesKey = "workbench.favorites.v1";
 const categoryFiltersKey = "workbench.categoryFilters.v1";
 const favorites = new Set();
@@ -57,10 +58,17 @@ try {
 } catch {
     applyTheme("dark");
 }
+try {
+    const savedInStock = localStorage.getItem(inStockKey);
+    $("in-stock-only").checked = savedInStock !== "false";
+} catch {
+    $("in-stock-only").checked = true;
+}
 const categoryStates = new Map();
 const dialog = $("filter");
-const refreshDialog = $("refresh-confirm");
 const cadPanel = $("cad-preview");
+const cadSplitter = $("cad-splitter");
+const cadHeightKey = "workbench.cadHeight";
 const cadZoom = $("cad-zoom");
 let requestId = 0;
 let searchId = 0;
@@ -75,18 +83,14 @@ let total = 0;
 let facetPage = 0;
 let library = {};
 let libraryAvailable = false;
-let rangeUnits = {};
 let onlyInstalled = false;
 let onlyFavorites = false;
 let active = null;
 let criteria = emptyFilters();
 let lastFamily = "";
 let edit = {};
-let editRanges = {};
 let working = false;
 let rows = [];
-let refreshPlan = null;
-let refreshPlanId = 0;
 let menuRow = null;
 let temporaryCategoryView = false;
 
@@ -101,7 +105,7 @@ try {
 }
 
 function emptyFilters() {
-    return { value: "", max_tolerance: "", selected: {}, ranges: {} };
+    return { selected: {} };
 }
 
 function saveCategoryFilters() {
@@ -193,43 +197,16 @@ function option(value, title = value) {
     return opt;
 }
 
-function formatRefreshAge(epochSeconds) {
-    if (typeof epochSeconds !== "number" || !Number.isFinite(epochSeconds)) return "";
-    const diffMs = Math.max(0, Date.now() - epochSeconds * 1000);
-    const minutes = Math.floor(diffMs / 60_000);
-    if (minutes < 1) return "just now";
-    if (minutes < 60) return `${minutes} min ago`;
-    const hours = Math.floor(minutes / 60);
-    if (hours < 24) return hours === 1 ? "1 hour ago" : `${hours} hours ago`;
-    const days = Math.floor(hours / 24);
-    return days === 1 ? "yesterday" : `${days} days ago`;
-}
-
 async function boot() {
     const summary = await rpc("summary");
     library = summary.installed;
     libraryAvailable = !summary.libraryError;
     $("installed").disabled = !libraryAvailable;
     $("installed").title = summary.libraryError || "";
-    rangeUnits = summary.rangeUnits || {};
     const snapshotEl = $("snapshot");
-    if (summary.sample) {
-        snapshotEl.textContent = `Sample catalog · ${format.format(summary.total)} parts`;
-        snapshotEl.title = "Sample catalog. Download the full catalog to search all in-stock parts.";
-        $("refresh").title = "Refresh catalog (sample catalog active)";
-    } else if (summary.ready) {
-        const age = formatRefreshAge(summary.refreshedAt);
-        const exact = summary.refreshedAt ? new Date(summary.refreshedAt * 1000).toLocaleString() : summary.date;
-        snapshotEl.textContent = age
-            ? `${format.format(summary.total)} in stock · Updated ${age}`
-            : `${format.format(summary.total)} in stock · ${summary.date}`;
-        snapshotEl.title = `Last refreshed: ${exact} (JLCParts snapshot: ${summary.date})`;
-        $("refresh").title = `Refresh catalog · Last refreshed ${age || summary.date} (${exact})`;
-    } else {
-        snapshotEl.textContent = "Catalog not downloaded";
-        snapshotEl.title = "";
-        $("refresh").title = "Refresh catalog";
-    }
+    snapshotEl.textContent = "Live JLCPCB";
+    snapshotEl.title = "Real-time JLCPCB SMT component catalog";
+    $("refresh").title = "Refresh live JLCPCB results";
     familyGroups.clear();
     for (const [family, subgroup, count] of summary.groups) {
         if (!familyGroups.has(family)) familyGroups.set(family, []);
@@ -242,22 +219,8 @@ async function boot() {
     }
     $("family").value = familyGroups.has(lastFamily) ? lastFamily : "";
     restoreCategoryFilters();
-    loadRecommendations();
     renderChips();
-    const banner = $("catalog-banner");
-    const bannerText = $("catalog-banner-text");
-    if (summary.sample || !summary.ready) {
-        bannerText.replaceChildren(
-            make("strong", summary.sample ? "Sample catalog active (3 parts only). " : "Catalog not downloaded yet. "),
-            document.createTextNode("Click Download Full Catalog (or ↻) to fetch all in-stock JLCParts components and enable full search.")
-        );
-        banner.hidden = false;
-    } else {
-        banner.hidden = true;
-    }
-    if (summary.sample) setStatus("Sample catalog. Stock counts are examples. Select Download Full Catalog for the full catalog.");
-    else if (!summary.ready) setStatus("Select Download Full Catalog to download the initial catalog.");
-    else if (summary.libraryError) setStatus(summary.libraryError);
+    if (summary.libraryError) setStatus(summary.libraryError);
     await search();
 }
 
@@ -266,26 +229,25 @@ function subgroups(previous = "") {
     const dropdown = $("subgroup");
     dropdown.replaceChildren(option("", "All subcategories"));
     for (const [label, count] of available.sort((a,b) => a[0].localeCompare(b[0], "en"))) {
-        dropdown.append(option(label, `${label} (${format.format(count)})`));
+        const title = typeof count === "number" ? `${label} (${format.format(count)})` : label;
+        dropdown.append(option(label, title));
     }
     dropdown.value = available.some(([value]) => value === previous) ? previous : "";
     dropdown.hidden = available.length === 0;
 }
 
 function filters(forFacet = false) {
-    const sort = $("sort").value;
+    const [sort, dir] = $("sort").value.split(":");
     const hideCatalogFilters = onlyInstalled || onlyFavorites;
     return {
         query: $("query").value.trim(), onlyInstalled, onlyFavorites,
         favoriteCodes: onlyFavorites ? [...favorites] : undefined,
         family: hideCatalogFilters ? "" : $("family").value,
         subgroup: hideCatalogFilters ? "" : $("subgroup").value,
-        value: hideCatalogFilters ? "" : forFacet ? $("value").value.trim() : criteria.value,
-        max_tolerance: hideCatalogFilters ? "" : forFacet ? $("tolerance").value.trim() : criteria.max_tolerance,
-        selected: hideCatalogFilters ? {} : forFacet ? edit : criteria.selected,
-        ranges: hideCatalogFilters ? {} : forFacet ? editRanges : criteria.ranges,
+        selected: hideCatalogFilters ? {} : forFacet ? edit : (criteria.selected || {}),
         basicOnly: !hideCatalogFilters && $("basic-only").checked,
-        sort, descending: sort === "stock"
+        inStockOnly: $("in-stock-only").checked,
+        sort: sort || "stock", descending: dir !== "asc"
     };
 }
 
@@ -316,17 +278,16 @@ async function search(target = 0, focusCode = "") {
     closePartMenu();
     clearTimeout(searchTimer);
     const id = ++searchId;
-    $("busy").textContent = "Searching…";
+    $("busy").textContent = focusCode ? `Locating ${focusCode}…` : "Searching…";
     $("previous").disabled = $("next").disabled = true;
     try {
         const request = { ...filters(), page: target, focusCode };
         let found = await rpc("search", request);
         if (id !== searchId || found?.cancelled) return;
-        const filtered = request.query || request.basicOnly || request.value || request.max_tolerance ||
-            Object.keys(request.selected).length || Object.keys(request.ranges).length;
+        const filtered = request.query || request.basicOnly || Object.keys(request.selected).length;
         if (focusCode && filtered && !found.rows.some(part => part.code === focusCode)) {
             const unfiltered = await rpc("search", {
-                ...request, query: "", basicOnly: false, value: "", max_tolerance: "", selected: {}, ranges: {}
+                ...request, query: "", basicOnly: false, selected: {}
             });
             if (id !== searchId) return;
             if (unfiltered.rows.some(part => part.code === focusCode)) {
@@ -347,8 +308,13 @@ async function search(target = 0, focusCode = "") {
         positionDetail();
         closeCad();
         renderRows();
-        if (found.source === "live" && !filtered && request.family && request.subgroup) {
-            updateLiveSubgroupCount(request.family, request.subgroup, found.total);
+        if (!filtered && !onlyInstalled && !onlyFavorites) {
+            if (request.family && request.subgroup) {
+                updateLiveSubgroupCount(request.family, request.subgroup, found.total);
+            } else if (!request.family) {
+                const suffix = request.inStockOnly ? "in stock" : "parts";
+                $("snapshot").textContent = `Live JLCPCB · ${format.format(found.total)} ${suffix}`;
+            }
         }
         if (focusCode) {
             const index = rows.findIndex(part => part.code === focusCode);
@@ -361,9 +327,9 @@ async function search(target = 0, focusCode = "") {
                 setStatus(`${focusCode} is no longer available in this category.`, true);
             }
         } else if (!onlyInstalled) {
-            if (found.source === "live") setStatus("Live JLCPCB stock");
-            else if (found.source === "local+live") setStatus("Local filters · Live JLCPCB stock");
-            else if (found.liveError) setStatus("JLCPCB live unavailable · Showing local catalog");
+            setStatus("Live JLCPCB stock");
+        } else {
+            setStatus("LCSC.IntLib · Live JLCPCB stock");
         }
     } catch (error) {
         if (id !== searchId) return;
@@ -440,12 +406,22 @@ function openPartMenu(part, row, x, y) {
     menuRow = row;
     const actions = [["Show in Category", () => {
         if (!temporaryCategoryView) saveCategoryFilters();
+        if (part.family && !familyGroups.has(part.family)) {
+            familyGroups.set(part.family, []);
+            $("family").append(option(part.family, part.family));
+        }
+        if (part.family && part.subcategory) {
+            const list = familyGroups.get(part.family);
+            if (list && !list.some(([name]) => name === part.subcategory)) {
+                list.push([part.subcategory, 1]);
+            }
+        }
         $("family").value = part.family;
         restoreCategoryFilters();
         subgroups(part.subcategory);
         restoreScopeFilters();
         changeCategory(part.code);
-    }, !familyGroups.has(part.family)]];
+    }, !part.family]];
     actions.push([favorites.has(part.code) ? "Remove from Favorites" : "Add to Favorites", () => toggleFavorite(part.code), false]);
     for (const [label, operation] of partOperations(part)) {
         actions.push([label, () => changePart(part, operation), working || !libraryAvailable]);
@@ -718,6 +694,7 @@ function closeCad() {
     $("cad-symbol-nav").hidden = true;
     if (cadZoom.open) cadZoom.close();
     cadPanel.hidden = true;
+    cadSplitter.hidden = true;
     $("datasheet").hidden = true;
     $("datasheet").disabled = false;
     $("datasheet").onclick = null;
@@ -753,6 +730,8 @@ function showCad(selected) {
     const { code } = selected.part;
     setCadMode(false);
     cadPanel.hidden = false;
+    cadSplitter.hidden = false;
+    updateCadSplitter();
     setDrawing("cad-symbol", null, "", "Loading…");
     setDrawing("cad-footprint", null, "", "Loading…");
     rpc("photos", { code, kind: "cad" }).then(data => {
@@ -770,10 +749,76 @@ function showCad(selected) {
 
 let cadModelLoad, disposeCadModel;
 
+function updateCadSplitter() {
+    if (cadSplitter.hidden) return;
+    const maxHeight = Math.max(112, window.innerHeight - 150);
+    const height = Math.round(cadPanel.getBoundingClientRect().height);
+    cadSplitter.setAttribute("aria-valuemin", "112");
+    cadSplitter.setAttribute("aria-valuemax", String(maxHeight));
+    cadSplitter.setAttribute("aria-valuenow", String(height));
+    cadSplitter.setAttribute("aria-valuetext", `${height} pixels`);
+}
+
+function setCadHeight(height, remember = false) {
+    if (height === null) {
+        cadPanel.style.removeProperty("--cad-height");
+    } else {
+        const maxHeight = Math.max(112, window.innerHeight - 150);
+        height = Math.max(112, Math.min(maxHeight, Math.round(height)));
+        cadPanel.style.setProperty("--cad-height", `${height}px`);
+    }
+    updateCadSplitter();
+    if (remember) {
+        try {
+            if (height === null) localStorage.removeItem(cadHeightKey);
+            else localStorage.setItem(cadHeightKey, String(height));
+        } catch {}
+    }
+}
+
+try {
+    const savedCadHeight = Number(localStorage.getItem(cadHeightKey));
+    if (savedCadHeight >= 112 && Number.isFinite(savedCadHeight)) {
+        cadPanel.style.setProperty("--cad-height", `${savedCadHeight}px`);
+    }
+} catch {}
+
+let cadDrag = null;
+cadSplitter.addEventListener("pointerdown", event => {
+    if (!event.isPrimary || event.button !== 0) return;
+    cadDrag = { y: event.clientY, height: cadPanel.getBoundingClientRect().height, moved: false };
+    cadSplitter.setPointerCapture(event.pointerId);
+    cadSplitter.focus({ preventScroll: true });
+    cadSplitter.classList.add("dragging");
+    event.preventDefault();
+});
+cadSplitter.addEventListener("pointermove", event => {
+    if (!cadDrag || !cadSplitter.hasPointerCapture(event.pointerId) || (event.clientY === cadDrag.y && !cadDrag.moved)) return;
+    cadDrag.moved = true;
+    setCadHeight(cadDrag.height + cadDrag.y - event.clientY);
+});
+cadSplitter.addEventListener("lostpointercapture", () => {
+    if (cadDrag?.moved && !cadSplitter.hidden) setCadHeight(cadPanel.getBoundingClientRect().height, true);
+    cadDrag = null;
+    cadSplitter.classList.remove("dragging");
+});
+cadSplitter.addEventListener("dblclick", () => setCadHeight(null, true));
+cadSplitter.addEventListener("keydown", event => {
+    const height = cadPanel.getBoundingClientRect().height;
+    const maxHeight = Math.max(112, window.innerHeight - 150);
+    const heights = { ArrowUp: height + 16, ArrowDown: height - 16, Home: 112, End: maxHeight };
+    if (!Object.hasOwn(heights, event.key)) return;
+    event.preventDefault();
+    setCadHeight(heights[event.key], true);
+});
+new ResizeObserver(updateCadSplitter).observe(cadPanel);
+
 function setCadMode(showModel) {
-    $("cad-view-2d").setAttribute("aria-pressed", String(!showModel));
-    $("cad-view-3d").setAttribute("aria-pressed", String(showModel));
-    $("cad-drawings").hidden = showModel;
+    const btn = $("cad-view-3d");
+    btn.textContent = showModel ? "2D" : "3D";
+    btn.setAttribute("aria-pressed", String(showModel));
+    btn.title = showModel ? "Switch to 2D footprint" : "Switch to 3D footprint";
+    $("cad-footprint").hidden = showModel;
     $("cad-model").hidden = !showModel;
     const code = active?.part.code || "";
     $("cad-code").textContent = code ? code + (showModel && code in library ? " · Workbench PcbLib" : " · EasyEDA") : "";
@@ -785,13 +830,14 @@ function stopCadModel() {
     cadModelLoad = disposeCadModel = null;
 }
 
-$("cad-view-2d").onclick = () => {
-    stopCadModel();
-    setCadMode(false);
-};
 $("cad-view-3d").onclick = async () => {
     const selected = active;
-    if (!selected || !$("cad-model").hidden) return;
+    if (!selected) return;
+    if (!$("cad-model").hidden) {
+        stopCadModel();
+        setCadMode(false);
+        return;
+    }
     setCadMode(true);
     const load = new AbortController();
     cadModelLoad = load;
@@ -805,7 +851,7 @@ $("cad-view-3d").onclick = async () => {
             status.textContent = "No 3D model available.";
             return;
         }
-        const { showModel } = await import("./preview3d/viewer.js");
+        const { showModel } = await import("./preview3d/viewer.js?v=pcb-2");
         if (load.signal.aborted) return;
         const dispose = await showModel($("cad-viewport"), payload, load.signal);
         if (load.signal.aborted) {
@@ -813,7 +859,7 @@ $("cad-view-3d").onclick = async () => {
             return;
         }
         disposeCadModel = dispose;
-        status.textContent = "Drag to rotate · Scroll to zoom";
+        status.textContent = "Drag: rotate · Right-drag: pan · Scroll: zoom";
     } catch (error) {
         if (!load.signal.aborted) status.textContent = error.message || "Could not load the 3D model.";
     }
@@ -869,7 +915,6 @@ function renderPartActions(container, part) {
 function setWorking(value) {
     working = value;
     $("refresh").disabled = value;
-    $("catalog-banner-refresh").disabled = value;
     $("open-settings").disabled = value;
     $("open-library-project").disabled = value;
     for (const button of detail.querySelectorAll(".part-actions button")) button.disabled = value || !libraryAvailable;
@@ -965,22 +1010,14 @@ function renderChips() {
     renderRecommendations();
     const chips = $("chips");
     chips.replaceChildren();
-    const keys = new Set([...Object.keys(criteria.selected), ...Object.keys(criteria.ranges)]);
-    const summaries = [["value", criteria.value], ["max_tolerance", criteria.max_tolerance]];
-    for (const key of keys) {
-        const values = criteria.selected[key] || [];
-        const { min, max } = criteria.ranges[key] || {};
-        const choices = values.length > 1 ? `${values.length} values` : values[0];
-        summaries.push([key, [choices, min && `≥ ${min}`, max && `≤ ${max}`].filter(Boolean).join(" · ")]);
-    }
-    for (const [key, value] of summaries) {
-        if (!value) continue;
-        const caption = key === "value" ? "Value" : key === "max_tolerance" ? "Max. tolerance"
-            : recommendations.find(([parameter]) => key === parameter)?.[1] || labels[key] || key;
+    const selected = criteria.selected || {};
+    for (const [key, values] of Object.entries(selected)) {
+        if (!Array.isArray(values) || !values.length) continue;
+        const caption = labels[key] || key;
+        const value = values.length > 1 ? `${values.length} values` : values[0];
         const chip = make("button", `${caption} · ${value} ×`, "chip");
         chip.onclick = () => {
-            if (key === "value" || key === "max_tolerance") criteria[key] = "";
-            else { delete criteria.selected[key]; delete criteria.ranges[key]; }
+            delete selected[key];
             saveCategoryFilters();
             renderChips();
             search();
@@ -993,20 +1030,15 @@ function renderChips() {
 async function openFilters(preset = null) {
     const id = ++facetId;
     quickFacet = preset?.key || null;
-    edit = Object.fromEntries(Object.entries(criteria.selected).map(([key, values]) => [key, [...values]]));
-    editRanges = { ...criteria.ranges };
+    edit = Object.fromEntries(Object.entries(criteria.selected || {}).map(([key, values]) => [key, [...values]]));
     $("filter-title").textContent = preset?.label || "All Filters";
-    $("filter-range").hidden = Boolean(preset);
     $("facet-key").hidden = Boolean(preset);
     $("facet-key").replaceChildren();
-    $("value").value = criteria.value;
-    $("tolerance").value = criteria.max_tolerance;
     $("facet-query").value = "";
     $("facet-options").replaceChildren();
     $("facet-page").textContent = "Loading…";
     $("facet-prev").disabled = $("facet-next").disabled = true;
     $("apply-filter").disabled = false;
-    showFacetRange();
     dialog.showModal();
     if (preset) {
         $("facet-query").focus();
@@ -1017,35 +1049,10 @@ async function openFilters(preset = null) {
         const keys = await rpc("keys", filters());
         if (id !== facetId || !dialog.open) return;
         $("facet-key").replaceChildren(...keys.map(key => option(key, labels[key] || key)));
-        showFacetRange();
         loadFacet();
     } catch (error) {
         if (id === facetId && dialog.open) $("facet-page").textContent = error.message;
     }
-}
-
-function showFacetRange() {
-    const key = quickFacet || $("facet-key").value;
-    const unit = key === "Temperature Coefficient" && $("family").selectedOptions[0]?.textContent === "Capacitors"
-        ? "" : Object.hasOwn(rangeUnits, key) ? rangeUnits[key] : "";
-    const example = { W: "e.g. 100 mW", "%": "e.g. 1%", "Ω": "e.g. 10 kΩ", count: "e.g. 4" };
-    $("facet-range").hidden = !unit;
-    for (const bound of ["min", "max"]) {
-        const input = $(`facet-${bound}`);
-        input.value = editRanges[key]?.[bound] || "";
-        input.placeholder = unit ? example[unit] || unit : "";
-    }
-    $("range-error").hidden = true;
-}
-
-function updateFacetRange() {
-    const key = quickFacet || $("facet-key").value;
-    const min = $("facet-min").value.trim(), max = $("facet-max").value.trim();
-    editRanges = { ...editRanges };
-    if (min || max) editRanges[key] = { min, max };
-    else delete editRanges[key];
-    $("range-error").hidden = true;
-    queueFacet();
 }
 
 function queueFacet() {
@@ -1075,9 +1082,10 @@ async function loadFacet(target = 0) {
                 const choices = new Set(edit[key] || []);
                 if (check.checked) choices.add(value);
                 else choices.delete(value);
-                edit[key] = [...choices];
+                if (choices.size) edit[key] = [...choices];
+                else delete edit[key];
             };
-            label.append(check, make("span", value), make("small", format.format(count)));
+            label.append(check, make("span", value), make("small", count > 0 ? format.format(count) : ""));
             $("facet-options").append(label);
         }
         if (!found.options.length) $("facet-options").append(make("p", "No matching values.", "note"));
@@ -1127,6 +1135,10 @@ function changeCategory(focusCode = "") {
     search(0, focusCode);
 }
 $("sort").onchange = () => search();
+$("in-stock-only").onchange = () => {
+    try { localStorage.setItem(inStockKey, String($("in-stock-only").checked)); } catch {}
+    search(0);
+};
 $("basic-only").onchange = () => { saveCategoryFilters(); search(); };
 $("previous").onclick = () => search(page - 1);
 $("next").onclick = () => search(page + 1);
@@ -1139,8 +1151,7 @@ $("clear-category-filters").onclick = () => {
 $("close-filter").onclick = () => dialog.close();
 $("close-zoom").onclick = () => cadZoom.close();
 cadZoom.addEventListener("close", () => $("cad-zoom-image").replaceChildren());
-$("facet-key").onchange = () => { showFacetRange(); loadFacet(); };
-$("facet-min").oninput = $("facet-max").oninput = updateFacetRange;
+$("facet-key").onchange = () => loadFacet();
 $("facet-query").oninput = () => {
     if (!quickFacet && !$("facet-key").value) return;
     queueFacet();
@@ -1148,30 +1159,12 @@ $("facet-query").oninput = () => {
 $("facet-prev").onclick = () => loadFacet(facetPage - 1);
 $("facet-next").onclick = () => loadFacet(facetPage + 1);
 $("clear-filter").onclick = () => {
-    editRanges = { ...editRanges };
-    if (quickFacet) { delete edit[quickFacet]; delete editRanges[quickFacet]; }
-    else { edit = {}; editRanges = {}; $("value").value = $("tolerance").value = ""; }
-    showFacetRange();
+    if (quickFacet) delete edit[quickFacet];
+    else edit = {};
     loadFacet();
 };
-$("apply-filter").onclick = async () => {
-    const ranges = editRanges;
-    $("apply-filter").disabled = true;
-    try {
-        if (Object.keys(ranges).length && await rpc("keys", { validateRanges: true, ranges }) !== true) {
-            throw new Error("Could not validate the numeric limits. Reload the panel and try again.");
-        }
-    } catch (error) {
-        if (dialog.open && ranges === editRanges) {
-            $("range-error").textContent = error.message;
-            $("range-error").hidden = false;
-        }
-        return;
-    } finally {
-        $("apply-filter").disabled = false;
-    }
-    if (!dialog.open || ranges !== editRanges) return;
-    criteria = { value: $("value").value.trim(), max_tolerance: $("tolerance").value.trim(), selected: edit, ranges };
+$("apply-filter").onclick = () => {
+    criteria = { selected: edit };
     saveCategoryFilters();
     dialog.close();
     renderChips();
@@ -1197,40 +1190,6 @@ const footprintsFolder = $("footprints-folder");
 let savedSettings;
 let settingsLoad = 0;
 let savingSettings = false;
-let supportRequest;
-
-async function loadSupportContact() {
-    try {
-        const contact = await (supportRequest ??= rpc("supportContact"));
-        const name = $("support-name");
-        name.textContent = contact.name;
-        name.hidden = !contact.name;
-        const email = $("support-email");
-        email.textContent = contact.email;
-        email.hidden = !contact.email;
-        if (contact.email) email.href = contact.emailUrl;
-        const linkedIn = $("support-linkedin");
-        linkedIn.hidden = !contact.linkedIn;
-        if (contact.linkedIn) linkedIn.href = contact.linkedIn;
-        $("support-contact").hidden = !(contact.name || contact.email || contact.linkedIn);
-    } catch {
-        supportRequest = null;
-    }
-}
-
-for (const [id, channel] of [["support-email", "email"], ["support-linkedin", "linkedin"]]) {
-    $(id).onclick = async event => {
-        event.preventDefault();
-        const status = $("support-status");
-        status.hidden = true;
-        try {
-            await rpc("supportContact", { channel });
-        } catch (error) {
-            status.textContent = error.message;
-            status.hidden = false;
-        }
-    };
-}
 
 function settingsStatus(text, isError = false) {
     const status = $("settings-status");
@@ -1253,7 +1212,6 @@ $("open-settings").onclick = async () => {
     const request = ++settingsLoad;
     settingsStatus("Loading settings…");
     settingsDialog.showModal();
-    loadSupportContact();
     try {
         const current = await rpc("settings");
         if (request !== settingsLoad || !settingsDialog.open) return;
@@ -1328,83 +1286,21 @@ $("settings-form").onsubmit = async event => {
     }
 };
 
-$("catalog-banner-refresh").onclick = () => $("refresh").click();
 $("refresh").onclick = async () => {
-    if (working || refreshDialog.open) return;
-    const planId = ++refreshPlanId;
-    const status = $("refresh-plan-status");
-    refreshPlan = null;
-    $("refresh-start").disabled = true;
-    $("refresh-sizes").hidden = true;
-    status.hidden = false;
-    status.textContent = "Checking download size…";
-    refreshDialog.showModal();
+    if (working) return;
+    setStatus("Refreshing live JLCPCB data…");
     try {
-        const plan = await rpc("summary", { refreshPlan: true });
-        if (planId !== refreshPlanId || !refreshDialog.open) return;
-        if (!plan?.version) throw new Error("Could not get the download size. Select Refresh catalog to try again.");
-        const size = bytes => bytes >= 1e9 ? `${format.format(bytes / 1e9)} GB` : `${format.format(Math.round(bytes / 1e6))} MB`;
-        $("refresh-download").textContent = size(plan.download);
-        $("refresh-recommended").textContent = size(plan.recommendedSpace);
-        $("refresh-free").textContent = size(plan.freeSpace);
-        $("refresh-sizes").hidden = false;
-        status.hidden = plan.freeSpace >= plan.recommendedSpace;
-        status.textContent = status.hidden ? "" : "Available disk space is below the recommended amount.";
-        refreshPlan = plan;
-        $("refresh-start").disabled = false;
-    } catch (error) {
-        if (planId === refreshPlanId && refreshDialog.open) {
-            status.textContent = `Download did not start. ${error.message}`;
-        }
-    }
-};
-$("refresh-cancel").onclick = () => refreshDialog.close();
-function setRefreshProgress(text, percent = null) {
-    const box = $("refresh-progress");
-    const bar = $("refresh-progress-bar");
-    if (!text) {
-        box.hidden = true;
-        bar.classList.remove("indeterminate");
-        bar.style.width = "0%";
-        return;
-    }
-    box.hidden = false;
-    $("refresh-progress-text").textContent = text;
-    if (typeof percent === "number" && Number.isFinite(percent)) {
-        const clamped = Math.max(0, Math.min(100, percent));
-        bar.classList.remove("indeterminate");
-        bar.style.width = `${clamped}%`;
-        $("refresh-progress-pct").textContent = `${Math.round(clamped)}%`;
-    } else {
-        bar.classList.add("indeterminate");
-        $("refresh-progress-pct").textContent = "";
-    }
-}
-
-$("refresh-start").onclick = async () => {
-    if (working || !refreshDialog.open || !refreshPlan) return;
-    const { version } = refreshPlan;
-    refreshDialog.close();
-    setWorking(true);
-    setStatus("Refreshing catalog…");
-    setRefreshProgress("Starting catalog refresh…", null);
-    try {
-        await rpc("refresh", { version }, (progress, percent) => {
-            setStatus(progress);
-            setRefreshProgress(progress, percent);
-        });
-        await boot();
-        setStatus("Catalog refreshed.");
+        await rpc("refresh");
+        try { library = await rpc("installed"); } catch {}
+        await search(page);
+        setStatus("Live JLCPCB results refreshed.");
     } catch (error) {
         setStatus(error.message, true);
-    } finally {
-        setRefreshProgress(null);
-        setWorking(false);
     }
 };
 wide.addEventListener("change", positionDetail);
 document.addEventListener("keydown", event => {
-    if (event.ctrlKey && event.key.toLowerCase() === "f" && !dialog.open && !refreshDialog.open && !settingsDialog.open) {
+    if (event.ctrlKey && event.key.toLowerCase() === "f" && !dialog.open && !settingsDialog.open) {
         event.preventDefault();
         $("query").focus();
     }

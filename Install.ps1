@@ -451,8 +451,8 @@ foreach ($file in 'LCSCWorkbenchPanel.dll','LCSCWorkbenchPanel.ins','ui\index.ht
     Resolve-File (Join-Path $payload $file) | Out-Null
 }
 Resolve-File (Join-Path $PSScriptRoot 'backend\panel_backend.py') | Out-Null
+Resolve-File (Join-Path $PSScriptRoot 'backend\categories.json') | Out-Null
 Resolve-File (Join-Path $PSScriptRoot 'WorkbenchLauncher.rcs') | Out-Null
-$sampleCatalog = Resolve-File (Join-Path $PSScriptRoot 'sample-catalog.sqlite')
 
 $detectedPython = Find-Python313
 $detectedNode = Find-Node20
@@ -575,14 +575,10 @@ if (!$Install) {
 Ensure-AltiumClosed
 
 $utf8 = [Text.UTF8Encoding]::new($false)
-New-Item -ItemType Directory -Path $backend -Force | Out-Null
-Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'backend') -File -Filter '*.py' |
+New-Item -ItemType Directory -Path $backend,(Join-Path $backend 'data') -Force | Out-Null
+Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'backend') -File |
+    Where-Object { $_.Extension -in '.py', '.json' } |
     Copy-Item -Destination $backend -Force
-$catalog = Join-Path $backend 'data\catalog.sqlite'
-if (!(Test-Path -LiteralPath $catalog)) {
-    New-Item -ItemType Directory -Path (Split-Path $catalog) -Force | Out-Null
-    Copy-Item -LiteralPath $sampleCatalog -Destination $catalog
-}
 if ($useLibrary) {
     $tools = Join-Path $bridgeRoot 'Library\StandardPassives'
     $ipc = Join-Path $bridgeRoot 'ipc'

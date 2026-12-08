@@ -8,12 +8,12 @@ Tested on Windows with **Altium Designer 26.2** and **Altium Designer Agile 26.8
 
 ## Features
 
-- **Fast local catalog search & sorting:** Paginated JLCParts in-stock catalog with SQLite FTS5 trigram search across LCSC codes, MPNs, descriptions, and product specifications. Displays unit prices and supports sorting by **Stock ↓**, **Price ↑**, **LCSC ↑**, **MPN ↑**, **Package ↑**, and **Value ↑**, with automatic cancellation of superseded queries and `↑`/`↓` keyboard navigation.
-- **Unit-aware parametric filtering & ★ Favorites:** Filter by category, package, manufacturer, and electrical specs with automatic unit normalization (`0.1 W` = `100 mW`, `10k` = `10000 Ω`, `10uH @ 100kHz`). Includes **Basic only**, per-category saved filters, and a dedicated **★ Favorites** tab for frequently used parts.
+- **Live JLCPCB catalog search & sorting:** Queries JLCPCB's live SMT component catalog directly — zero 500 MB database downloads required. Part counts, stock numbers, unit prices, and newly stocked parts match `jlcpcb.com/parts` 1:1. Supports sorting by **Stock ↓**, **Price ↑**, **Price ↓**, and **Stock ↑**, with automatic cancellation of superseded queries and `↑`/`↓` keyboard navigation.
+- **Category browsing, live filters & ★ Favorites:** Browse all JLCPCB categories and subcategories, filter by **Basic only**, **Package**, **Manufacturer**, and **JLCPCB class**, and save per-category filters. Includes a dedicated **★ Favorites** tab backed by a tiny local JSON metadata cache and live stock refresh.
 - **Live stock, pricing, photos & 2D/3D CAD previews:** Live JLCPCB stock/price tiers, one-click LCSC code **Copy**, product photos, datasheets, multi-part EasyEDA 2D symbol drawings (`Part A / B / C` switcher), and interactive full-color 3D preview (Three.js PBR + `RoomEnvironment` + warm OCCT WASM STEP & EasyEDA OBJ).
 - **One-click library management & placement:** Use **Add to Library**, **Add to Library and Place**, **Place**, **Re-import** (fresh EasyEDA refresh), **Remove from Library**, or **Show in Category**. Installed parts that go out of stock in the catalog snapshot are highlighted in the **LCSC.IntLib** tab.
 - **Safe local library editing & visible folder:** Choose a visible library output folder during install (default: `%USERPROFILE%\LCSC-Workbench-Library`) and open it anytime via **Settings → Open**. Click **Edit Library** to edit `LCSC.SchLib` or `LCSC.PcbLib` and save — Workbench compiles and swaps `LCSC.IntLib` atomically in the background with automatic rollback, font-table merging, and revision pruning. Supported 8-size chip resistors and MLCCs (`01005`–`2512`) reuse bundled reflow footprints and nominal STEP bodies; inductors, polarized capacitors, arrays, and other passives import cleanly using EasyEDA footprints.
-- **Light & Dark themes + clear refresh progress:** Switch between **Dark** and **Light** themes in **Settings**. First launch highlights **Download Full Catalog**, shows a real-time progress bar (MB/s & percentage) during refresh, and displays when the catalog was last updated (`Updated 3 days ago`).
+- **Light & Dark themes + instant refresh:** Switch between **Dark** and **Light** themes in **Settings**, and click **↻** anytime to clear the short-lived query cache and pull fresh live JLCPCB stock.
 
 ## Quick Install (Recommended)
 
@@ -59,11 +59,10 @@ Additional flags: `-AltiumExe`, `-ExtensionsDir`, `-PythonExe`, `-NodeExe`, `-Li
 
 ## Getting Started
 
-1. A fresh workspace opens with a 3-part sample catalog (**C25804**, **C2040**, **C655266**) and displays a **Download Full Catalog** banner at the top.
-2. Click **Download Full Catalog** (or **↻**) to check the download size and available disk space, then confirm to download the full JLCParts catalog with a live progress bar and build local search indexes.
-3. Open any `SchDoc`, select **C25804** (10 kΩ 0603 resistor), and click **Add to Library and Place**.
-4. Star frequently used parts to access them anytime in **★ Favorites**, or use **LCSC.IntLib** to **Place**, **Re-import**, or **Remove from Library**.
-5. Click **Edit Library** to customize symbols in `LCSC.SchLib` or footprints in `LCSC.PcbLib`, save, and use **Place** — Workbench compiles and applies your changes automatically.
+1. Open the **LCSC Workbench** panel in Altium Designer — live JLCPCB search and category browsing work immediately with no catalog download required.
+2. Open any `SchDoc`, search **C25804** (10 kΩ 0603 resistor), and click **Add to Library and Place**.
+3. Star frequently used parts to access them anytime in **★ Favorites**, or use **LCSC.IntLib** to **Place**, **Re-import**, or **Remove from Library**.
+4. Click **Edit Library** to customize symbols in `LCSC.SchLib` or footprints in `LCSC.PcbLib`, save, and use **Place** — Workbench compiles and applies your changes automatically.
 
 Use Altium's **Update From PCB Libraries** workflow to push footprint geometry edits to boards that already contain placed components ([Altium guide](https://www.altium.com/documentation/altium-designer/pcb/placing-components/updating-footprints-libraries)).
 
@@ -95,7 +94,7 @@ powershell -ExecutionPolicy Bypass -File .\Build-Package.ps1 -OutputDirectory .\
 - Backend error logs: `%LOCALAPPDATA%\LCSCWorkbench\Beta\backend.log`
 - Library worker logs: `%LOCALAPPDATA%\LCSCWorkbench\Beta\integration\ipc\intlib-queue\updates.log`
 
-Please open a [GitHub Issue](https://github.com/ufuksimsek/lcsc-workbench/issues) with your Altium version, Workbench version, `npnp` version, LCSC part code, and the relevant log excerpt. Contact options are also available in **Settings → Support & Feedback**. [Contact Ufuk Şimşek](mailto:ufuuksimsek@gmail.com) · [LinkedIn](https://www.linkedin.com/in/ufuk-simsek/)
+Please open a [GitHub Issue](https://github.com/ufuksimsek/lcsc-workbench/issues) with your Altium version, Workbench version, `npnp` version, LCSC part code, and the relevant log excerpt.
 
 ## License
 

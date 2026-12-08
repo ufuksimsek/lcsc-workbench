@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -170,11 +171,12 @@ def normalize_source(node, worker, code, schematic, footprint=None):
 
 def worker_command(*args):
     node, worker, *_ = integration()
+    env = {**os.environ, "LCSC_WORKBENCH_PYTHON": sys.executable}
     try:
         result = subprocess.run(
             [str(node), str(worker), *args], capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=145 if args[0] in {"--place", "--remove", "--sync-saved-library"} else 16,
-            creationflags=NO_WINDOW,
+            creationflags=NO_WINDOW, env=env,
         )
     except subprocess.TimeoutExpired as error:
         raise RuntimeError("The Workbench library bridge did not respond in time.") from error
@@ -271,12 +273,14 @@ def replace_file(source, target):
         temp.unlink(missing_ok=True)
 
 
-def add_part(part, notify=lambda _message: None, dry_run=False, reimport=False):
+def add_part(part, notify=lambda _message: None, dry_run=False, reimport=False, place_after=False):
     if not CODE.fullmatch(part["code"]):
         raise ValueError("Invalid LCSC code.")
     node, worker, queue, converter, root = integration()
     code = part["code"].upper()
     if not dry_run and not reimport and code in installed():
+        if place_after:
+            return {"message": place_part(code)}
         return f"{code} is already in LCSC.IntLib."
     category = PASSIVES.get(part["family"], "")
     prefix = re.sub(r"[^A-Za-z0-9_.+-]", "_", part["mpn"]).strip(".")[:85] or code
@@ -315,19 +319,37 @@ def add_part(part, notify=lambda _message: None, dry_run=False, reimport=False):
     pending.write_text(
         f"[Job]\nCode={code}\nSymbol={reference}\nCategory={category}\n"
         f"Description={description}\nPartCount=1\nSchLib={schematic}\nPcbLib={footprint}\n"
-        f"StandardModel={model}\nReimport={1 if reimport else 0}\n",
+        f"StandardModel={model}\nReimport={1 if reimport else 0}\nPlaceAfterAdd={1 if place_after else 0}\n",
         encoding="utf-8",
     )
     pending.rename(request)
     notify(f"Waiting for Altium to {'re-import' if reimport else 'compile'} {code}…")
+    worker_env = {**os.environ, "LCSC_WORKBENCH_PYTHON": sys.executable}
     process = subprocess.Popen(
-        [str(node), str(worker)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW
+        [str(node), str(worker)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        creationflags=NO_WINDOW, env=worker_env,
     )
     done, failed = (Path(f"{request}.{suffix}") for suffix in ("done", "failed"))
     deadline = time.monotonic() + 140
     while time.monotonic() < deadline:
         if done.is_file():
-            return f"{code} {'was re-imported into' if reimport else 'is ready in'} LCSC.IntLib."
+            added_msg = f"{code} {'was re-imported into' if reimport else 'is ready in'} LCSC.IntLib."
+            if not place_after:
+                return added_msg
+            done_text = done.read_text(encoding="utf-8", errors="replace")
+            placement = next(
+                (line.split("PlacementStatus=", 1)[1].strip() for line in done_text.splitlines()
+                 if line.startswith("PlacementStatus=")),
+                "",
+            )
+            if placement == "PLACED":
+                return {"message": f"{code} is ready to place. Click the schematic to place it or press Esc to exit."}
+            if placement.startswith("PLACE_ERR:"):
+                return {"message": added_msg, "placementError": placement.split("PLACE_ERR:", 1)[1].strip()}
+            try:
+                return {"message": place_part(code)}
+            except (RuntimeError, OSError) as error:
+                return {"message": added_msg, "placementError": str(error)}
         if failed.is_file():
             lines = (queue / "updates.log").read_text(encoding="utf-8", errors="replace").splitlines()
             detail = next((line.split(f"{request.name}: ", 1)[1] for line in reversed(lines)
@@ -335,5 +357,5 @@ def add_part(part, notify=lambda _message: None, dry_run=False, reimport=False):
             raise RuntimeError(detail or "Could not update the Altium library.")
         if process.poll() not in (None, 0) and not (queue / "worker.lock").exists():
             raise RuntimeError("Could not start compiling LCSC.IntLib.")
-        time.sleep(0.4)
+        time.sleep(0.05)
     raise TimeoutError("Compilation timed out. The request may still be queued.")

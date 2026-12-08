@@ -114,6 +114,20 @@ function atomicWrite(target, data) {
   }
 }
 
+function touchPublished(file, sourceFiles = []) {
+  let latestMs = Date.now();
+  for (const src of sourceFiles) {
+    try {
+      const ms = fs.statSync(src).mtimeMs;
+      if (ms > latestMs) latestMs = ms;
+    } catch {
+      // Ignore missing optional source files.
+    }
+  }
+  const stamp = new Date(latestMs + 10);
+  fs.utimesSync(file, stamp, stamp);
+}
+
 function readSettings() {
   return JSON.parse(fs.readFileSync(path.join(root, 'ipc', 'appsettings.json'), 'utf8').replace(/^\uFEFF/, ''));
 }
@@ -125,6 +139,7 @@ function deployRequest(procedure) {
   const psLiteral = value => `'${value.replaceAll("'", "''")}'`;
   const command = [
     '$ErrorActionPreference = "Stop"',
+    'if (-not (Get-Process -Name X2 -ErrorAction SilentlyContinue)) { throw "Altium Designer is not running." }',
     '$launch = New-Object System.Diagnostics.ProcessStartInfo',
     `$launch.FileName = ${psLiteral(settings.AltiumExecutablePath)}`,
     `$launch.Arguments = ${psLiteral(args)}`,
@@ -310,12 +325,13 @@ function stageProject(sources, filename) {
 async function requestAltium(procedure, statusFile, timeout = 60) {
   try {
     await deployRequest(procedure);
-    for (let tick = 0; tick < timeout * 4; tick++) {
-      await pause(250);
+    const deadline = Date.now() + timeout * 1000;
+    while (Date.now() < deadline) {
+      await pause(50);
       if (!fs.existsSync(statusFile)) continue;
       const result = fs.readFileSync(statusFile, 'utf8').replace(/^\uFEFF/, '').trim();
-      if (result !== 'OK') throw new Error(result || 'Altium returned an empty result for ' + procedure);
-      return;
+      if (result === 'OK' || result.startsWith('OK|')) return result;
+      throw new Error(result || 'Altium returned an empty result for ' + procedure);
     }
     throw new Error('Timed out waiting for Altium to run ' + procedure);
   } finally {
@@ -347,22 +363,32 @@ function activeLibrary() {
 function retarget(folder) {
   if (path.dirname(folder).toLowerCase() !== publications.toLowerCase() ||
       !/^C[1-9]\d+-[a-z0-9]+$/i.test(path.basename(folder))) throw new Error('Invalid LCSC publication target');
+  const pyHelper = path.join(__dirname, 'retarget-junction.py');
+  const python = process.env.LCSC_WORKBENCH_PYTHON || 'python.exe';
+  if (fs.existsSync(pyHelper)) {
+    try {
+      cp.execFileSync(python, [pyHelper, currentDirectory, folder], { windowsHide: true, timeout: 5000 });
+      return;
+    } catch {
+      // Fall back to PowerShell helper if Python is unavailable on PATH.
+    }
+  }
   cp.execFileSync('powershell.exe', [
     '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'retarget-junction.ps1'),
     '-Junction', currentDirectory, '-Target', folder,
   ], { windowsHide: true, timeout: 15000 });
 }
 
-async function applyRegistration(status, file, { retire = '', count = -1, symbol = '', reload = false } = {}) {
+async function applyRegistration(status, file, { retire = '', count = -1, symbol = '', reload = false, place = false } = {}) {
   fs.rmSync(status, { force: true });
   atomicWrite(controlFile, '\uFEFF[Publish]\r\nStatus=' + status + '\r\nLibrary=' + file +
     '\r\nRetire=' + retire + '\r\nCount=' + count + '\r\nSymbol=' + symbol +
-    '\r\nReload=' + Number(reload) + '\r\n');
-  await requestAltium('ApplyWorkbenchLibrary', status, 20);
+    '\r\nReload=' + Number(reload) + '\r\nPlace=' + Number(place) + '\r\n');
+  return await requestAltium('ApplyWorkbenchLibrary', status, 20);
 }
 
-function refreshStable(statusFile, count, symbol = '', reload = false) {
-  return applyRegistration(statusFile + '.stable', currentIntLib, { count, symbol, reload });
+function refreshStable(statusFile, count, symbol = '', reload = false, place = false) {
+  return applyRegistration(statusFile + '.stable', currentIntLib, { count, symbol, reload, place });
 }
 
 async function migrateRegistration(statusFile) {
@@ -520,29 +546,36 @@ async function update(jobPath, jobName, { verificationRoot, rebuildExisting = fa
       else atomicWrite(projectFile, priorProject);
     }
   };
+  const placeAfter = job?.PlaceAfterAdd === '1';
   if (firstBuild) {
     fs.symlinkSync(nextDirectory, currentDirectory, 'junction');
     try {
       writeSources();
+      touchPublished(path.join(nextDirectory, 'LCSC.IntLib'), [projectFile, ...consolidatedSources]);
       atomicWrite(activeFile, JSON.stringify({ stable: true }) + '\n');
     } catch (error) {
       restoreSources();
       fs.rmdirSync(currentDirectory);
       throw error;
     }
-    await refreshStable(statusFile, components.size, added.name);
+    const applyResult = await refreshStable(statusFile, components.size, added.name, false, placeAfter);
     log(`PUBLISHED ${job.Code} as the first component [${jobName}]`);
-    return;
+    return placementOutcome(applyResult);
   }
   await migrateRegistration(statusFile);
   let switched = false;
+  let applyResult = 'OK';
   try {
     writeSources();
+    touchPublished(path.join(nextDirectory, 'LCSC.IntLib'), [projectFile, ...consolidatedSources]);
     retarget(nextDirectory);
     switched = true;
-    await refreshStable(statusFile, components.size, added?.name, reimport);
+    applyResult = await refreshStable(statusFile, components.size, added?.name, reimport, placeAfter);
   } catch (error) {
     restoreSources();
+    if (intLib && fs.existsSync(intLib)) {
+      touchPublished(intLib, [projectFile, ...consolidatedSources]);
+    }
     if (switched) {
       retarget(path.dirname(intLib));
       await refreshStable(statusFile, previous.size);
@@ -551,6 +584,15 @@ async function update(jobPath, jobName, { verificationRoot, rebuildExisting = fa
   }
   log(`PUBLISHED ${code} (${components.size} components in two source libraries) [${jobName}]`);
   pruneRevisions();
+  return placementOutcome(applyResult);
+}
+
+function placementOutcome(applyResult) {
+  if (typeof applyResult !== 'string' || !applyResult.startsWith('OK|')) return null;
+  const tag = applyResult.slice(3);
+  if (tag === 'PLACED') return { placementStatus: 'PLACED' };
+  if (tag.startsWith('PLACE_ERR:')) return { placementStatus: tag };
+  return null;
 }
 
 function activeIndex() {
@@ -573,8 +615,9 @@ function activeIndex() {
 
 const MAX_MODEL_BYTES = 8_000_000;
 
-function stepModels(pcbLibrary, footprintName) {
-  const pcb = CFB.read(pcbLibrary, { type: 'file' });
+const ALTIUM_UNIT_MM = 0.0254 / 10000;
+
+function resolveFootprintBuffer(pcb, footprintName) {
   const aliases = CFB.find(pcb, '/SectionKeys')?.content;
   let section = footprintName;
   if (aliases?.length >= 4) {
@@ -595,8 +638,166 @@ function stepModels(pcbLibrary, footprintName) {
   }
   const footprint = CFB.find(pcb, '/' + section + '/Data')?.content;
   if (!footprint) throw new Error('The named footprint is missing from its source PCB library.');
+  return Buffer.isBuffer(footprint) ? footprint : Buffer.from(footprint);
+}
+
+function parseAltiumFootprint(buf) {
+  const round = value => Math.round(value * 10000) / 10000;
+  const pads = [], holes = [], tracks = [], arcs = [];
+  if (!buf || buf.length < 6) return null;
+  let off = 0;
+  const nameLen = buf.readUInt32LE(off);
+  off += 4 + nameLen;
+  if (off > buf.length) return null;
+
+  const padLayer = id => (id === 1 ? 'top' : id === 32 ? 'bottom' : id === 74 ? 'multi' : null);
+  const lineLayer = id => (id === 33 ? 'topSilk' : id === 34 ? 'bottomSilk' : id === 57 ? 'fab' : null);
+
+  while (off < buf.length) {
+    const recType = buf[off++];
+    if (recType === 2) {
+      const subs = [];
+      for (let s = 0; s < 6; s++) {
+        if (off + 4 > buf.length) return null;
+        const len = buf.readUInt32LE(off);
+        off += 4;
+        if (off + len > buf.length) return null;
+        subs.push(buf.subarray(off, off + len));
+        off += len;
+      }
+      const sub4 = subs[4], sub5 = subs[5];
+      if (sub4.length < 61) continue;
+      const layer = padLayer(sub4[0]);
+      if (!layer) continue;
+      const x = sub4.readInt32LE(13) * ALTIUM_UNIT_MM;
+      const y = sub4.readInt32LE(17) * ALTIUM_UNIT_MM;
+      const w = Math.abs(sub4.readInt32LE(21)) * ALTIUM_UNIT_MM;
+      const h = Math.abs(sub4.readInt32LE(25)) * ALTIUM_UNIT_MM;
+      const hole = Math.abs(sub4.readInt32LE(45)) * ALTIUM_UNIT_MM;
+      const rawShape = sub4[49];
+      const rot = sub4.readDoubleLE(52);
+      const plated = sub4[60] !== 0;
+      if (hole > 0.05 && !plated && w <= hole + 0.02 && h <= hole + 0.02) {
+        holes.push({ x: round(x), y: round(y), d: round(hole) });
+        continue;
+      }
+      let shape = rawShape === 2 ? 'rect' : rawShape === 9 ? 'roundrect' : 'oval';
+      let radius = 0;
+      if (sub5.length >= 596 && sub5[532] === 9) {
+        shape = 'roundrect';
+        const pct = Math.max(0, Math.min(100, sub5[564]));
+        radius = Math.min(w, h) * 0.5 * (pct / 100);
+      } else if (shape === 'oval' && Math.abs(w - h) < 0.005) {
+        shape = 'ellipse';
+      }
+      const pad = {
+        shape,
+        x: round(x),
+        y: round(y),
+        w: round(w),
+        h: round(h),
+        rot: Number.isFinite(rot) ? Math.round(rot * 100) / 100 : 0,
+        layer,
+        hole: round(hole),
+        plated,
+      };
+      if (radius > 0.005) pad.radius = round(radius);
+      if (sub4.length >= 105 && sub4[100] === 2) {
+        const slot = Math.abs(sub4.readInt32LE(101)) * ALTIUM_UNIT_MM;
+        if (slot > hole + 0.01) pad.slot = round(slot);
+      }
+      if (w > 0 && h > 0) pads.push(pad);
+    } else if (recType === 4) {
+      if (off + 4 > buf.length) return null;
+      const len = buf.readUInt32LE(off);
+      off += 4;
+      if (off + len > buf.length) return null;
+      const b = buf.subarray(off, off + len);
+      off += len;
+      if (b.length < 33) continue;
+      const layer = lineLayer(b[0]);
+      if (!layer) continue;
+      const x1 = b.readInt32LE(13) * ALTIUM_UNIT_MM;
+      const y1 = b.readInt32LE(17) * ALTIUM_UNIT_MM;
+      const x2 = b.readInt32LE(21) * ALTIUM_UNIT_MM;
+      const y2 = b.readInt32LE(25) * ALTIUM_UNIT_MM;
+      const w = Math.max(0.08, Math.abs(b.readInt32LE(29)) * ALTIUM_UNIT_MM);
+      tracks.push({ layer, w: round(w), points: [[round(x1), round(y1)], [round(x2), round(y2)]] });
+    } else if (recType === 1) {
+      if (off + 4 > buf.length) return null;
+      const len = buf.readUInt32LE(off);
+      off += 4;
+      if (off + len > buf.length) return null;
+      const b = buf.subarray(off, off + len);
+      off += len;
+      if (b.length < 45) continue;
+      const layer = lineLayer(b[0]);
+      if (!layer) continue;
+      const x = b.readInt32LE(13) * ALTIUM_UNIT_MM;
+      const y = b.readInt32LE(17) * ALTIUM_UNIT_MM;
+      const r = Math.abs(b.readInt32LE(21)) * ALTIUM_UNIT_MM;
+      const start = b.readDoubleLE(25);
+      const end = b.readDoubleLE(33);
+      const w = Math.max(0.08, Math.abs(b.readInt32LE(41)) * ALTIUM_UNIT_MM);
+      if (r > 0.01 && Number.isFinite(start) && Number.isFinite(end)) {
+        arcs.push({ layer, w: round(w), x: round(x), y: round(y), r: round(r), start: round(start), end: round(end) });
+      }
+    } else if (recType === 5) {
+      for (let s = 0; s < 2; s++) {
+        if (off + 4 > buf.length) return null;
+        const len = buf.readUInt32LE(off);
+        off += 4 + len;
+      }
+    } else if (recType === 6) {
+      if (off + 4 > buf.length) return null;
+      const len = buf.readUInt32LE(off);
+      off += 4;
+      if (off + len > buf.length) return null;
+      const b = buf.subarray(off, off + len);
+      off += len;
+      if (b.length >= 37) {
+        const layer = padLayer(b[0]);
+        if (layer) {
+          const x1 = b.readInt32LE(13) * ALTIUM_UNIT_MM;
+          const y1 = b.readInt32LE(17) * ALTIUM_UNIT_MM;
+          const x2 = b.readInt32LE(21) * ALTIUM_UNIT_MM;
+          const y2 = b.readInt32LE(25) * ALTIUM_UNIT_MM;
+          const rot = b.readDoubleLE(29);
+          const w = Math.abs(x2 - x1), h = Math.abs(y2 - y1);
+          if (w > 0 && h > 0) {
+            pads.push({
+              shape: 'rect',
+              x: round((x1 + x2) / 2),
+              y: round((y1 + y2) / 2),
+              w: round(w),
+              h: round(h),
+              rot: Number.isFinite(rot) ? Math.round(rot * 100) / 100 : 0,
+              layer,
+              hole: 0,
+              plated: true,
+            });
+          }
+        }
+      }
+    } else {
+      if (off + 4 > buf.length) return null;
+      const len = buf.readUInt32LE(off);
+      off += 4 + len;
+    }
+  }
+
+  const hasSilk = tracks.some(t => t.layer === 'topSilk') || arcs.some(a => a.layer === 'topSilk');
+  const finalTracks = hasSilk ? tracks.filter(t => t.layer !== 'fab') : tracks;
+  const finalArcs = hasSilk ? arcs.filter(a => a.layer !== 'fab') : arcs;
+  if (!pads.length && !holes.length && !finalTracks.length && !finalArcs.length) return null;
+  return { pads, holes, tracks: finalTracks, arcs: finalArcs };
+}
+
+function stepModels(pcbLibrary, footprintName) {
+  const pcb = CFB.read(pcbLibrary, { type: 'file' });
+  const footprint = resolveFootprintBuffer(pcb, footprintName);
   const metadata = CFB.find(pcb, '/Library/Models/Data')?.content;
-  if (!metadata?.length) return [];
+  if (!metadata?.length) return { models: [], footprint: null };
   const bodies = footprint.toString('latin1').split('\0').filter(text => /\|MODELID=\{[\da-f-]+\}/i.test(text));
   const parameter = (text, key) => text.split('|').find(item => item.startsWith(key + '='))?.slice(key.length + 1) || '';
   const toMm = raw => (Number.parseFloat(raw) || 0) * 0.0254;
@@ -631,7 +832,13 @@ function stepModels(pcbLibrary, footprintName) {
       models.push({ format: 'step', data: step.toString('base64'), rotation, translation });
     }
   }
-  return models;
+  let geometry = null;
+  try {
+    geometry = parseAltiumFootprint(footprint);
+  } catch {
+    geometry = null;
+  }
+  return { models, footprint: geometry };
 }
 
 function previewModel(code) {
@@ -642,16 +849,20 @@ function previewModel(code) {
   const record = components.get(part.name.toUpperCase());
   const sources = new Set(projectSources(fs.readFileSync(projectFile, 'latin1')).map(file => file.toLowerCase()));
   const models = [];
+  let footprint = null;
   for (const [name, filename] of record.modelSources) {
     const source = path.basename(filename).toLowerCase() === 'lcsc.pcblib' && sources.has(consolidatedSources[1].toLowerCase())
       ? consolidatedSources[1] : path.resolve(library, filename);
     if (!sources.has(source.toLowerCase()) || !fs.existsSync(source)) continue;
-    models.push(...stepModels(source, name));
+    const extracted = stepModels(source, name);
+    models.push(...extracted.models);
+    if (!footprint && extracted.footprint) footprint = extracted.footprint;
     if (models.length > 12 || models.reduce((total, model) => total + model.data.length, 0) > MAX_MODEL_BYTES * 1.34) {
       throw new Error('The 3D models exceed the preview size limit.');
     }
   }
-  return models.length ? { source: 'Workbench PcbLib', models } : null;
+  if (!models.length) return null;
+  return footprint ? { source: 'Workbench PcbLib', models, footprint } : { source: 'Workbench PcbLib', models };
 }
 
 async function syncSavedLibrary({ force = false } = {}) {
@@ -790,6 +1001,7 @@ async function removePart(rawCode) {
     let switched = false;
     try {
       atomicWrite(consolidatedSources[0], fs.readFileSync(stagedSch));
+      touchPublished(path.join(nextDirectory, 'LCSC.IntLib'), [projectFile, ...consolidatedSources]);
       retarget(nextDirectory);
       switched = true;
       await refreshStable(statusFile, components.size, '', true);
@@ -821,14 +1033,15 @@ async function place(code) {
     atomicWrite(control, `\uFEFF[Place]\r\nLibrary=${file}\r\nSymbol=${part.name}\r\nStatus=${status}\r\n`);
     await deployRequest('PlaceWorkbenchPart');
     let interactive = 0;
-    for (let tick = 0; tick < 48; tick++) {
-      await pause(250);
+    const deadline = Date.now() + 12_000;
+    while (Date.now() < deadline) {
+      await pause(50);
       if (fs.existsSync(status)) {
         const result = fs.readFileSync(status, 'utf8').replace(/^\uFEFF/, '').trim();
         if (result === 'OK') return;
         throw new Error(result || 'Altium returned an empty placement result');
       }
-      if (fs.existsSync(status + '.active') && ++interactive >= 4) return;
+      if (fs.existsSync(status + '.active') && ++interactive >= 3) return;
     }
     throw new Error('Altium did not respond to the placement request');
   } finally {
@@ -917,7 +1130,10 @@ async function main() {
         for (const name of names) {
           const file = path.join(queue, name);
           try {
-            await update(file, name);
+            const outcome = await update(file, name);
+            if (outcome?.placementStatus) {
+              fs.appendFileSync(file, `\nPlacementStatus=${outcome.placementStatus}\n`);
+            }
             fs.renameSync(file, `${file}.done`);
           } catch (error) {
             log(`FAILED ${name}: ${error.message}`);

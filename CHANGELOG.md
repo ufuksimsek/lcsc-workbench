@@ -2,6 +2,24 @@
 
 All notable changes to **LCSC Workbench for Altium Designer** are documented here.
 
+## v0.1.17-beta
+
+### Added
+- **Pure Live JLCPCB Catalog (`backend/jlcpcb_live.py`, `backend/categories.json`)**: replaced the 500 MB offline `jlcparts` archive and ~1.3 GB local SQLite database with direct live JLCPCB catalog queries backed by a 23 KB category taxonomy (`44` families, `697` subcategories) and lightweight local `parts_cache.json` + live `batch_stock` overlay for `★ Favorites` and `LCSC.IntLib`.
+- **`In stock only` filter toggle**: enabled by default (persisted in `localStorage`) and wired directly to JLCPCB's live `stockFlag`; `Basic only` defaults to unchecked.
+- **3D preview with PCB & footprint (`cad_preview.py`, `update-intlib.cjs`, `viewer.mjs`)**: renders a 1.6 mm PCB substrate with real drilled holes, ENIG gold SMD/through-hole pads, plated barrels, and true-width silkscreen directly underneath both live EasyEDA `.obj` models (with accurate `c_rotation`, `z`, and outline-center alignment) and installed Altium `.PcbLib` STEP models.
+- **Inline Footprint 3D/2D toggle & bright interactive viewer (`panel.js`, `viewer.mjs`)**: moved the `3D`/`2D` switch inside the Footprint pane so Symbol stays visible alongside 3D, enabled rotate/pan/zoom/double-click reset on a bright studio backdrop (`#f0f3f7`), and added a draggable `#cad-splitter` bar to resize the CAD preview height.
+
+### Changed
+- **Faster `Add to Library and Place`**: merged `ApplyWorkbenchLibrary` + `PlaceLibraryComponent` into a single Altium script invocation when placing immediately, added a fast Python `FSCTL_SET_REPARSE_POINT` NTFS junction swap helper (`retarget-junction.py` with PowerShell fallback), and tightened IPC polling to 50 ms.
+- **Dev deploy 3D bundling (`Dev-Deploy.ps1`)**: automatically builds and deploys `preview3d/viewer.js` via `esbuild` alongside backend, bridge, and UI edits.
+- **Removed offline catalog UI & personal contact links**: simplified toolbar/refresh controls (`↻` clears live cache and refreshes immediately) and removed `support.json` / personal contact footer links.
+
+### Fixed
+- **Double-compile bug on library add/remove (`update-intlib.cjs`)**: updates published `LCSC.IntLib` timestamps strictly after source writes and rollbacks so Altium no longer triggers a redundant second compile.
+- **Altium launch safety (`update-intlib.cjs`)**: guards script dispatch against cold-booting extra `X2.exe` instances if Altium Designer is not running.
+- **EasyEDA 3D orientation & stale `c_origin` handling (`cad_preview.py`, `viewer.mjs`)**: fixed sideways OBJ rotation and uses `SVGNODE.childNodes` outline centers when EasyEDA `c_origin` metadata is stale.
+
 ## v0.1.16-beta
 
 ### Added

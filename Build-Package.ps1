@@ -22,7 +22,7 @@ if (!$AltiumSystemDir) {
     if (!$AltiumSystemDir) { $AltiumSystemDir = Join-Path $env:ProgramFiles 'Altium\AD26\System' }
 }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
-$package = Join-Path $OutputDirectory 'LCSC-Workbench-v0.1.16-beta'
+$package = Join-Path $OutputDirectory 'LCSC-Workbench-v0.1.17-beta'
 $archive = "$package.zip"
 if ((Test-Path -LiteralPath $package) -or (Test-Path -LiteralPath $archive)) {
     throw 'Choose an output directory that does not already contain this version.'
@@ -70,16 +70,15 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'footprints\README.md') -Destina
 foreach ($file in 'README.md','CHANGELOG.md','USAGE.txt','THIRD-PARTY.md','LICENSE','Install.cmd','Uninstall.cmd','Install.ps1','registration.xml','WorkbenchLauncher.rcs') {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $package
 }
-Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'backend') -File -Filter '*.py' |
+Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'backend') -File |
+    Where-Object { $_.Extension -in '.py', '.json' } |
     Copy-Item -Destination "$package\backend"
 foreach ($file in 'CHANGES.md','altium-bridge\WorkbenchHost.pas','altium-bridge\WorkbenchHost.PrjScr',
     'Library\StandardPassives\package.json','Library\StandardPassives\package-lock.json',
     'Library\StandardPassives\update-intlib.cjs','Library\StandardPassives\standardize-passive.cjs','Library\StandardPassives\merge-libraries.cjs',
-    'Library\StandardPassives\normalize-export.cjs','Library\StandardPassives\retarget-junction.ps1') {
+    'Library\StandardPassives\normalize-export.cjs','Library\StandardPassives\retarget-junction.ps1','Library\StandardPassives\retarget-junction.py') {
     Copy-Item -LiteralPath (Join-Path "$PSScriptRoot\integration" $file) -Destination (Join-Path "$package\integration" $file)
 }
-& $Python -X utf8 (Join-Path $PSScriptRoot 'backend\sample_catalog.py') (Join-Path $package 'sample-catalog.sqlite')
-if ($LASTEXITCODE -ne 0) { throw 'Sample catalog build failed.' }
 $forbidden = @(Get-ChildItem -LiteralPath $package -Recurse -File | Where-Object {
     ($_.Extension -ieq '.dll' -and $_.Name -ine 'LCSCWorkbenchPanel.dll') -or
     $_.Extension -in '.pdb','.log','.alf','.lic','.bak' -or
