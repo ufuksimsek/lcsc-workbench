@@ -22,7 +22,7 @@ if (!$AltiumSystemDir) {
     if (!$AltiumSystemDir) { $AltiumSystemDir = Join-Path $env:ProgramFiles 'Altium\AD26\System' }
 }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
-$package = Join-Path $OutputDirectory 'LCSC-Workbench-v0.1.15-beta'
+$package = Join-Path $OutputDirectory 'LCSC-Workbench-v0.1.16-beta'
 $archive = "$package.zip"
 if ((Test-Path -LiteralPath $package) -or (Test-Path -LiteralPath $archive)) {
     throw 'Choose an output directory that does not already contain this version.'

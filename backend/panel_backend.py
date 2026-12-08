@@ -13,6 +13,7 @@ from pathlib import Path
 import altium
 import cad_preview
 import catalog
+import jlcpcb_live
 from category_filters import recommended_filters
 from numeric_filters import UNITS, parse_ranges
 
@@ -27,7 +28,15 @@ PART_FIELDS = ("code", "family", "subcategory", "mpn", "maker", "package", "part
 
 @lru_cache(maxsize=128)
 def selected_media(code, filename):
-    return catalog.product_media(code, filename, catalog.archived_datasheet(DB, code))
+    archived = jlcpcb_live.cached_datasheet(code) or (catalog.archived_datasheet(DB, code) if DB.is_file() else "")
+    return catalog.product_media(code, filename, archived)
+
+
+def _sync_stock_async(rows):
+    if not rows or not DB.is_file():
+        return
+    snapshot = [{"code": r.get("code"), "stock": r.get("stock"), "unit_price": r.get("unit_price")} for r in rows]
+    threading.Thread(target=jlcpcb_live.sync_local_stock, args=(DB, snapshot), daemon=True).start()
 
 
 def send(message):
@@ -84,6 +93,7 @@ def handle(command, data, progress):
         if ready:
             with CHANGE:
                 catalog.optimize_filters(DB)
+                catalog.upgrade_categories(DB)
                 catalog.upgrade_search(DB)
                 catalog.upgrade_price(DB)
             full, total, date, groups = catalog.summary(DB)
@@ -111,24 +121,52 @@ def handle(command, data, progress):
             return recommended_filters(DB, family, subgroup)
         return catalog.facet_keys(DB, family, subgroup)
     if command in ("search", "facet"):
-        if not DB.is_file():
-            return {"options": [], "more": False} if command == "facet" else {"page": 0, "total": 0, "rows": []}
         query = filters(data)
         page = max(0, min(int(data.get("page", 0)), 100_000))
         if command == "facet":
+            if not DB.is_file():
+                return {"options": [], "more": False}
             key, term = str(data.get("key", ""))[:250], str(data.get("term", ""))[:250]
             options, more = catalog.facet_options(DB, key, term, page, **query)
             return {"options": options, "more": more}
-        if data.get("onlyInstalled") and not any(query[key] for key in ("value", "max_tolerance", "selected", "ranges", "basic_only")):
-            rows = existing_rows(query["query"])
-            count = len(rows)
-            page = min(page, max(0, (count - 1) // catalog.PAGE_SIZE))
-            return {"page": page, "total": count,
-                    "rows": rows[page * catalog.PAGE_SIZE:(page + 1) * catalog.PAGE_SIZE]}
+        if data.get("onlyInstalled"):
+            if not DB.is_file():
+                return {"page": 0, "total": 0, "rows": [], "source": "local"}
+            if not any(query[key] for key in ("value", "max_tolerance", "selected", "ranges", "basic_only")):
+                rows = existing_rows(query["query"])
+                count = len(rows)
+                page = min(page, max(0, (count - 1) // catalog.PAGE_SIZE))
+                return {"page": page, "total": count, "source": "local",
+                        "rows": rows[page * catalog.PAGE_SIZE:(page + 1) * catalog.PAGE_SIZE]}
         sort = data.get("sort", "stock")
         if sort not in ("code", "display_value", "package", "part_class", "stock", "mpn", "unit_price"):
             sort = "stock"
+        descending = bool(data.get("descending", True))
         focus_code = str(data.get("focusCode", "")).upper()
+        valid_focus = focus_code if catalog.CODE.fullmatch(focus_code) else ""
+        live_mode = data.get("liveMode", True) is not False
+        live_error = ""
+
+        if live_mode and jlcpcb_live.can_search(sort=sort, focus_code=valid_focus, **query):
+            try:
+                live_page, live_total, live_rows = jlcpcb_live.search(
+                    page=page, sort=(sort, descending), **query,
+                )
+                _sync_stock_async(live_rows)
+                return {
+                    "page": live_page,
+                    "total": live_total,
+                    "source": "live",
+                    "rows": [{key: row.get(key) for key in PART_FIELDS} for row in live_rows],
+                }
+            except (OSError, ValueError, RuntimeError) as error:
+                live_error = str(error) or type(error).__name__
+                if not DB.is_file():
+                    raise RuntimeError(f"JLCPCB live search failed and no local catalog is installed. {live_error}")
+
+        if not DB.is_file():
+            return {"page": 0, "total": 0, "rows": [], "source": "local"}
+
         my_db = None
 
         def track_db(conn):
@@ -144,11 +182,22 @@ def handle(command, data, progress):
 
         try:
             page, total, rows = catalog.search(
-                DB, page=page, sort=(sort, bool(data.get("descending", True))),
-                focus_code=focus_code if catalog.CODE.fullmatch(focus_code) else "",
+                DB, page=page, sort=(sort, descending),
+                focus_code=valid_focus,
                 on_connect=track_db, **query,
             )
-            return {"page": page, "total": total, "rows": [{key: row.get(key) for key in PART_FIELDS} for row in rows]}
+            source = "local"
+            if live_mode and not live_error and not data.get("onlyInstalled") and rows:
+                if jlcpcb_live.overlay_live_stock(rows, sort_key=sort, descending=descending):
+                    source = "local+live"
+                    _sync_stock_async(rows)
+            payload = {
+                "page": page, "total": total, "source": source,
+                "rows": [{key: row.get(key) for key in PART_FIELDS} for row in rows],
+            }
+            if live_error:
+                payload["liveError"] = live_error
+            return payload
         except sqlite3.OperationalError as error:
             if "interrupted" in str(error).lower():
                 return {"page": 0, "total": 0, "rows": [], "cancelled": True}
@@ -165,6 +214,7 @@ def handle(command, data, progress):
         with CHANGE:
             count = catalog.refresh(DB, progress, approved_version=version)
             selected_media.cache_clear()
+            jlcpcb_live.clear_cache()
             return count
     code = str(data.get("code", "")).upper()
     if not catalog.CODE.fullmatch(code):
@@ -195,13 +245,19 @@ def handle(command, data, progress):
         with CHANGE:
             return altium.remove_part(code)
     if command == "add":
-        if not DB.is_file():
-            raise RuntimeError("Download the catalog before adding parts.")
         with CHANGE:
-            rows = catalog.search(DB, query=code)[2]
-            if not rows:
-                raise RuntimeError("This part was not found in the in-stock catalog.")
-            added = altium.add_part(rows[0], progress, reimport=data.get("reimport") is True)
+            part = jlcpcb_live.cached_part(code)
+            if part is None and DB.is_file():
+                rows = catalog.search(DB, query=code)[2]
+                part = rows[0] if rows else None
+            if part is None:
+                try:
+                    part = jlcpcb_live.lookup(code)
+                except (OSError, ValueError, RuntimeError):
+                    part = None
+            if part is None:
+                raise RuntimeError("This part was not found in the JLCPCB catalog.")
+            added = altium.add_part(part, progress, reimport=data.get("reimport") is True)
             if data.get("placeAfterAdd") is not True:
                 return added
             progress(f"{code} · Starting placement in Altium…")

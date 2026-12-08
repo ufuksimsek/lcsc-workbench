@@ -293,7 +293,23 @@ function scheduleSearch() {
     saveCategoryFilters();
     clearTimeout(searchTimer);
     ++searchId;
-    searchTimer = setTimeout(() => search(), 145);
+    searchTimer = setTimeout(() => search(), 260);
+}
+
+function updateLiveSubgroupCount(family, subgroup, count) {
+    if (!family || !subgroup || typeof count !== "number") return;
+    const list = familyGroups.get(family);
+    if (list) {
+        const entry = list.find(([name]) => name === subgroup);
+        if (entry) entry[1] = count;
+    }
+    const dropdown = $("subgroup");
+    for (const opt of dropdown.options) {
+        if (opt.value === subgroup) {
+            opt.textContent = `${subgroup} (${format.format(count)})`;
+            break;
+        }
+    }
 }
 
 async function search(target = 0, focusCode = "") {
@@ -331,6 +347,9 @@ async function search(target = 0, focusCode = "") {
         positionDetail();
         closeCad();
         renderRows();
+        if (found.source === "live" && !filtered && request.family && request.subgroup) {
+            updateLiveSubgroupCount(request.family, request.subgroup, found.total);
+        }
         if (focusCode) {
             const index = rows.findIndex(part => part.code === focusCode);
             if (index >= 0) {
@@ -341,6 +360,10 @@ async function search(target = 0, focusCode = "") {
             } else {
                 setStatus(`${focusCode} is no longer available in this category.`, true);
             }
+        } else if (!onlyInstalled) {
+            if (found.source === "live") setStatus("Live JLCPCB stock");
+            else if (found.source === "local+live") setStatus("Local filters · Live JLCPCB stock");
+            else if (found.liveError) setStatus("JLCPCB live unavailable · Showing local catalog");
         }
     } catch (error) {
         if (id !== searchId) return;

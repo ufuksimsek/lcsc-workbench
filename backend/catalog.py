@@ -5,6 +5,7 @@ import shutil
 import sqlite3
 import tempfile
 import time
+from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +27,84 @@ VALUES = {
 FAMILIES = {"Resistors": "Direnç", "Capacitors": "Kondansatör", "Inductors, Coils, Chokes": "Bobin"}
 # Keep legacy SQLite family keys so installed catalogs and saved filters continue to work.
 FAMILY_LABELS = {**{key: name for name, key in FAMILIES.items()}, "Diğer": "Uncategorized"}
+CATEGORY_MIGRATION = "category_normalization_v1"
+FAMILY_ALIASES = {
+    **FAMILIES,
+    "Inductors/Coils/Transformers": "Bobin",
+    "Inductors & Chokes & Transformers": "Bobin",
+    "Power Supply Chip": "Power Management (PMIC)",
+    "Power Management ICs": "Power Management (PMIC)",
+    "Power Management": "Power Management (PMIC)",
+    "Triode/MOS Tube/Transistor": "Transistors/Thyristors",
+    "Transistors": "Transistors/Thyristors",
+    "Communication Interface Chip/UART/485/232": "Interface",
+    "Interface ICs": "Interface",
+    "ADC/DAC/Data Conversion": "Data Acquisition",
+    "Analog ICs": "Data Acquisition",
+    "Data Converters": "Data Acquisition",
+    "Operational Amplifier/Comparator": "Amplifiers/Comparators",
+    "Amplifiers": "Amplifiers/Comparators",
+    "Single Chip Microcomputer/Microcontroller": "Embedded Processors & Controllers",
+    "Logic ICs": "Logic",
+    "TVS/Fuse/Board Level Protection": "Circuit Protection",
+    "Fuses": "Circuit Protection",
+    "Crystal Oscillator/Oscillator/Resonator": "Crystals, Oscillators, Resonators",
+    "Crystals": "Crystals, Oscillators, Resonators",
+    "Resonators/Oscillators": "Crystals, Oscillators, Resonators",
+    "Bead/Filter/EMI Optimization": "Filters",
+    "Filters/EMI Optimization": "Filters",
+    "RTC/Clock Chip": "Clock/Timing",
+    "Clock And Timing": "Clock/Timing",
+    "Nixie Tube Driver/LED Driver": "LED Drivers",
+    "Display Modules / LED Drivers / Display Drivers": "LED Drivers",
+    "Key/Switch": "Switches",
+    "Radio Frequency Chip/Antenna": "RF And Wireless",
+    "RF & Radio": "RF And Wireless",
+    "Optocouplers/Photocouplers": "Optoisolators",
+    "Optocoupler": "Optoisolators",
+    "Photoelectric Devices": "Optoelectronics",
+    "LED/Photoelectric Devices": "Optoelectronics",
+    "Audio Components/Vibration Motors": "Audio Products / Vibration Motors",
+    "Audio Products/Micromotors": "Audio Products / Vibration Motors",
+    "Hardware Fasteners": "Hardware/Fasteners/Sealing",
+    "Wires And Cables": "Wire/Cable/DataCable",
+    "Wires and cables": "Wire/Cable/DataCable",
+    "Terminal": "Connectors",
+    "Consumables And Auxiliary Materials": "Consumables",
+    "Other": "Others",
+}
+SUBCATEGORY_OVERRIDES = {
+    "Optocouplers - Phototransistor Output": ("Optoisolators", "Transistor, Photovoltaic Output Optoisolators"),
+    "Transistor Output Optocoupler": ("Optoisolators", "Transistor, Photovoltaic Output Optoisolators"),
+    "Optocouplers - Logic Output": ("Optoisolators", "Logic Output Optoisolators"),
+    "Logic Output Optocoupler": ("Optoisolators", "Logic Output Optoisolators"),
+    "Solid State Relays - MOS Output (PhotoMOS)": ("Optoisolators", "Solid State Relays (MOS Output)"),
+    "Optocouplers - Thyristor Signal Output": ("Optoisolators", "Triac, SCR Output Optoisolators"),
+    "Photoelectric Thyristor (Solid State Relays)": ("Optoisolators", "Solid State Relays (Triac Output)"),
+    "Optocouplers": ("Optoisolators", "Optocouplers"),
+    "Infrared (IR) LEDs": ("Optoelectronics", "Infrared LED Emitters"),
+    "IGBT": ("Transistors/Thyristors", "IGBTs"),
+    "Motor Drivers": ("Motor Driver ICs", "Motor Drivers"),
+    "Darlington Transistor Array Driver": ("Transistors/Thyristors", "Darlington Transistor Array Driver"),
+    "Cables and wire clips": ("Wire/Cable/DataCable", "Cables And Wire Clips"),
+}
+DESCRIPTION_SUFFIX_ALIASES = (
+    ("disc capacitors", ("Kondansatör", "Ceramic Disc Capacitors")),
+    ("circular connector", ("Connectors", "Circular Connectors & Cable Connectors")),
+    ("din41612 connectors", ("Connectors", "DIN41612 Connectors")),
+    ("photovoltaic(solar panel)connectors", ("Connectors", "Photovoltaic (Solar Panel) Connectors")),
+    ("smt copper sheet", ("Consumables", "Metal Products * SMT Copper Sheet")),
+)
+PLACEHOLDER_FAMILIES = frozenset({"Diğer", "Global Sourcing Parts", "Old Batch"})
+MIXED_LEGACY_FAMILIES = frozenset({
+    "Optocoupler/LED/Digital Tube/Photoelectric Device",
+    "Optocouplers & LEDs & Infrared",
+    "Pushbutton Switches & Relays",
+    "Driver ICs",
+})
+PLACEHOLDER_SUBCATEGORIES = frozenset({"", "Global Sourcing Parts", "Old Batch", "Others", "New Arrivals"})
+SMD_CHIP_PACKAGES = frozenset({"01005", "0201", "0402", "0603", "0805", "1206", "1210", "1812", "2010", "2512"})
+_ROHS_SUFFIX_RE = re.compile(r"\s+rohs\s*$", re.I)
 PREFIXES = {"p": 1e-12, "n": 1e-9, "u": 1e-6, "m": 1e-3, "": 1, "k": 1e3, "M": 1e6, "G": 1e9}
 PAGE_SIZE = 80
 FACET_SIZE = 60
@@ -204,15 +283,18 @@ def refresh(database, notify=lambda _message: None, source=None, *, approved_ver
                 CREATE INDEX parts_family_stock ON parts(family, stock DESC);
                 CREATE INDEX parts_value ON parts(si_value);
                 CREATE INDEX parts_price ON parts(unit_price);
-                CREATE TABLE groups AS SELECT family, subcategory, count(*) AS total
-                    FROM parts GROUP BY family, subcategory;
                 CREATE TABLE datasheets (lcsc INTEGER PRIMARY KEY, url TEXT NOT NULL);
                 INSERT INTO datasheets SELECT lcsc, datasheet FROM upstream.jlc_components
                     WHERE present=1 AND stock>0 AND datasheet<>'';
+            """)
+            db.execute("DETACH DATABASE upstream")
+            normalize_categories(db, notify=notify)
+            db.executescript("""
+                CREATE TABLE groups AS SELECT family, subcategory, count(*) AS total
+                    FROM parts GROUP BY family, subcategory;
                 CREATE TABLE metadata AS SELECT 'jlcparts' AS source, sum(total) AS total,
                     (SELECT max(fetched_at) FROM parts) AS snapshot FROM groups;
             """)
-            db.execute("DETACH DATABASE upstream")
             count = db.execute("SELECT total FROM metadata").fetchone()[0]
             if not count:
                 raise ValueError("The JLCParts archive contains no in-stock parts.")
@@ -288,6 +370,219 @@ def upgrade_price(database):
             db.execute("ALTER TABLE parts ADD COLUMN unit_price REAL")
             db.execute("UPDATE parts SET unit_price = unit_price(price) WHERE price <> ''")
             db.execute("CREATE INDEX IF NOT EXISTS parts_price ON parts(unit_price)")
+
+
+def _infer_category_from_attributes(package, raw_attributes):
+    if not raw_attributes or raw_attributes == "{}":
+        return None
+    try:
+        specs = json.loads(raw_attributes)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(specs, dict) or not specs:
+        return None
+    pkg = str(package or "").strip().upper()
+    part_type = str(specs.get("Type") or "")
+    has_r = bool(specs.get("Resistance"))
+    has_c = bool(specs.get("Capacitance"))
+    has_l = bool(specs.get("Inductance"))
+    if has_r and not has_c and not has_l:
+        if "thermistor" in part_type.lower() or "ntc" in part_type.lower():
+            return ("Direnç", "NTC Thermistors")
+        if pkg in SMD_CHIP_PACKAGES or "film resistor" in part_type.lower():
+            return ("Direnç", "Chip Resistor - Surface Mount")
+        return ("Direnç", "")
+    if has_c and not has_r and not has_l:
+        if pkg in SMD_CHIP_PACKAGES and (specs.get("Temperature Coefficient") or specs.get("Dielectric Material")):
+            return ("Kondansatör", "Multilayer Ceramic Capacitors MLCC - SMD/SMT")
+        return ("Kondansatör", "")
+    if has_l and not has_r and not has_c:
+        if specs.get("Current - Saturation(Isat)") or specs.get("Current - Saturation (Isat)"):
+            return ("Bobin", "Power Inductors")
+        return ("Bobin", "Inductors (SMD)" if pkg in SMD_CHIP_PACKAGES else "")
+    if specs.get("RDS(on)") and (
+        specs.get("Current - Continuous Drain(Id)") or specs.get("Drain to Source Voltage") or specs.get("FET Type")
+    ):
+        return ("Transistors/Thyristors", "MOSFETs")
+    if specs.get("Clamping Voltage"):
+        if part_type == "ESD":
+            return ("Circuit Protection", "ESD Protection Devices")
+        if part_type == "TVS":
+            return ("Circuit Protection", "TVS")
+    return None
+
+
+def _extract_passive_value(family, raw_attributes):
+    attr_key = VALUES.get(family)
+    if not attr_key or not raw_attributes or raw_attributes == "{}":
+        return "", None
+    try:
+        specs = json.loads(raw_attributes)
+    except (ValueError, TypeError):
+        return "", None
+    if not isinstance(specs, dict):
+        return "", None
+    raw = specs.get(attr_key)
+    if raw is None or raw == "":
+        return "", None
+    text = str(raw)
+    return text, magnitude(text)
+
+
+def normalize_categories(db, *, notify=None):
+    """Merge duplicate legacy families and recover missing/Global Sourcing categories."""
+    if notify is not None:
+        _report(notify, "Normalizing part categories…", 78)
+
+    # 1. Build canonical subcategory -> family mapping from existing valid rows.
+    raw_groups = db.execute("SELECT family, subcategory, count(*) FROM parts GROUP BY family, subcategory").fetchall()
+    sub_families = defaultdict(Counter)
+    family_totals = Counter()
+    for fam, sub, cnt in raw_groups:
+        sub = sub or ""
+        override = SUBCATEGORY_OVERRIDES.get(sub)
+        if override is not None:
+            canon_fam, canon_sub = override
+        else:
+            canon_fam, canon_sub = FAMILY_ALIASES.get(fam, fam or "Diğer"), sub
+        if (canon_fam in PLACEHOLDER_FAMILIES or canon_fam in MIXED_LEGACY_FAMILIES
+                or canon_sub in PLACEHOLDER_SUBCATEGORIES):
+            continue
+        sub_families[canon_sub][canon_fam] += cnt
+        family_totals[canon_fam] += cnt
+
+    sub_to_family = {}
+    for sub, counts in sub_families.items():
+        ranked = sorted(counts.items(), key=lambda kv: (kv[1], family_totals[kv[0]], kv[0]), reverse=True)
+        sub_to_family[sub] = ranked[0][0]
+
+    # 2. Apply family alias, subcategory override, and dominant-family consolidation in bulk.
+    pair_updates = []
+    for fam, sub, _ in raw_groups:
+        sub_clean = sub or ""
+        override = SUBCATEGORY_OVERRIDES.get(sub_clean)
+        if override is not None:
+            new_fam, new_sub = override
+        else:
+            new_fam = FAMILY_ALIASES.get(fam, fam or "Diğer")
+            new_sub = sub_clean
+        if new_sub in sub_to_family:
+            new_fam = sub_to_family[new_sub]
+        if new_fam != fam or new_sub != sub_clean:
+            pair_updates.append((new_fam, new_sub, fam, sub))
+    if pair_updates:
+        db.executemany(
+            "UPDATE parts SET family = ?, subcategory = ? WHERE family = ? AND COALESCE(subcategory, '') = COALESCE(?, '')",
+            pair_updates,
+        )
+
+    # 3. Recover rows stuck in Uncategorized / Global Sourcing Parts / Old Batch / empty subcategory.
+    by_last_word = defaultdict(list)
+    for sub in sorted(sub_to_family.keys(), key=len, reverse=True):
+        low = sub.lower()
+        parts_words = low.split()
+        if parts_words:
+            by_last_word[parts_words[-1]].append((low, sub_to_family[sub], sub))
+    for alias_low, (alias_fam, alias_sub) in DESCRIPTION_SUFFIX_ALIASES:
+        words = alias_low.split()
+        if words:
+            by_last_word[words[-1]].append((alias_low, alias_fam, alias_sub))
+
+    def match_description(desc):
+        if not desc:
+            return None
+        cleaned = _ROHS_SUFFIX_RE.sub("", desc).strip()
+        if not cleaned:
+            return None
+        low = cleaned.lower()
+        words = low.split()
+        if not words:
+            return None
+        for cand_low, cand_fam, cand_sub in by_last_word.get(words[-1], ()):
+            if low == cand_low or low.endswith(" " + cand_low):
+                return cand_fam, cand_sub
+        return None
+
+    placeholder_query = """
+        SELECT rowid, family, subcategory, package, description, attributes, display_value
+        FROM parts
+        WHERE family IN ('Diğer', 'Global Sourcing Parts', 'Old Batch')
+           OR COALESCE(subcategory, '') IN ('', 'Global Sourcing Parts', 'Old Batch')
+    """
+    row_updates = []
+    for rowid, fam, sub, package, desc, attrs, display_val in db.execute(placeholder_query):
+        recovered = match_description(desc)
+        if recovered is None and (fam in PLACEHOLDER_FAMILIES or sub in ("Global Sourcing Parts", "Old Batch")):
+            recovered = _infer_category_from_attributes(package, attrs)
+        if recovered is None:
+            continue
+        new_fam, new_sub = recovered
+        if new_fam == fam and new_sub == (sub or ""):
+            continue
+        new_display, new_si = display_val, None
+        need_value = new_fam in VALUES and not (display_val or "")
+        if need_value:
+            new_display, new_si = _extract_passive_value(new_fam, attrs)
+            row_updates.append((new_fam, new_sub, new_display, new_si, 1, rowid))
+        else:
+            row_updates.append((new_fam, new_sub, None, None, 0, rowid))
+
+    if row_updates:
+        db.executemany(
+            """UPDATE parts
+               SET family = ?, subcategory = ?,
+                   display_value = CASE WHEN ? THEN ? ELSE display_value END,
+                   si_value = CASE WHEN ? THEN ? ELSE si_value END
+               WHERE rowid = ?""",
+            [(f, s, need, dv, need, si, rid) for f, s, dv, si, need, rid in row_updates],
+        )
+
+    # 4. Also backfill missing passive values for parts moved into Direnç/Kondansatör/Bobin via family aliases.
+    passive_backfill = []
+    for rowid, fam, attrs in db.execute(
+        "SELECT rowid, family, attributes FROM parts WHERE family IN ('Direnç', 'Kondansatör', 'Bobin') AND COALESCE(display_value, '') = ''"
+    ):
+        dv, si = _extract_passive_value(fam, attrs)
+        if dv:
+            passive_backfill.append((dv, si, rowid))
+    if passive_backfill:
+        db.executemany("UPDATE parts SET display_value = ?, si_value = ? WHERE rowid = ?", passive_backfill)
+
+    # 5. Record migration completion.
+    db.execute("CREATE TABLE IF NOT EXISTS migrations (name TEXT PRIMARY KEY)")
+    db.execute("INSERT OR IGNORE INTO migrations(name) VALUES (?)", (CATEGORY_MIGRATION,))
+
+
+def upgrade_categories(database):
+    with closing(sqlite3.connect(database, timeout=45)) as db:
+        tables = {row[0] for row in db.execute(
+            "SELECT name FROM sqlite_master WHERE name IN ('parts', 'groups', 'param_keys', 'migrations')")}
+        if "parts" not in tables or "groups" not in tables:
+            return
+        if "migrations" in tables and db.execute(
+            "SELECT 1 FROM migrations WHERE name = ?", (CATEGORY_MIGRATION,)
+        ).fetchone():
+            return
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='migrations'"
+            ).fetchone() and db.execute(
+                "SELECT 1 FROM migrations WHERE name = ?", (CATEGORY_MIGRATION,)
+            ).fetchone():
+                return
+            normalize_categories(db)
+            db.execute("DROP TABLE IF EXISTS groups")
+            db.execute("CREATE TABLE groups AS SELECT family, subcategory, count(*) AS total FROM parts GROUP BY family, subcategory")
+            if "param_keys" in tables:
+                db.execute("DROP TABLE IF EXISTS param_keys")
+                db.execute("""
+                    CREATE TABLE param_keys AS
+                        SELECT p.family, p.subcategory, j.key FROM parts p, json_each(p.attributes) j
+                        WHERE j.type IN ('text','real','integer') AND j.value != ''
+                        GROUP BY p.family, p.subcategory, j.key
+                """)
+            db.execute("ANALYZE main")
 
 
 def _facet_column(db, key, family):

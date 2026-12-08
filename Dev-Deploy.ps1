@@ -11,7 +11,7 @@ param(
     [string]$ExtensionsDir,
     [string]$AltiumSystemDir,
     [string]$Dotnet,
-    [string]$DataRoot = (Join-Path $env:LOCALAPPDATA 'LCSCWorkbench\Beta')
+    [string]$DataRoot
 )
 $ErrorActionPreference = 'Stop'
 $extensionId = 'LCSCWorkbenchPanel'
@@ -29,6 +29,19 @@ if (!$ExtensionsDir) {
 $extTarget = Join-Path $ExtensionsDir $extensionId
 if (!(Test-Path -LiteralPath $extTarget -PathType Container)) {
     throw "Extension is not installed at $extTarget. Run Install.cmd or Install.ps1 -Install first."
+}
+
+if (!$DataRoot) {
+    $backendJson = Join-Path $extTarget 'backend.json'
+    if (Test-Path -LiteralPath $backendJson -PathType Leaf) {
+        $cfg = Get-Content -LiteralPath $backendJson -Raw | ConvertFrom-Json
+        if ($cfg.script) {
+            $DataRoot = Split-Path -Parent (Split-Path -Parent $cfg.script)
+        }
+    }
+    if (!$DataRoot) {
+        $DataRoot = Join-Path $env:LOCALAPPDATA 'LCSCWorkbench\Beta'
+    }
 }
 
 $backendTarget = Join-Path $DataRoot 'backend'

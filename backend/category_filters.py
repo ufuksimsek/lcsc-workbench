@@ -106,7 +106,7 @@ PROFILES = {
     "Amplifiers/Comparators": AMPLIFIERS, "Amplifiers": AMPLIFIERS, "Operational Amplifier/Comparator": AMPLIFIERS,
     "Logic": LOGIC, "Logic ICs": LOGIC,
     "Interface": INTERFACE, "Interface ICs": INTERFACE,
-    "Analog ICs": CONVERTERS, "ADC/DAC/Data Conversion": CONVERTERS,
+    "Data Acquisition": CONVERTERS, "Analog ICs": CONVERTERS, "ADC/DAC/Data Conversion": CONVERTERS,
     "Switches": (
         ("Switch Type", "Switch Type", "Type"), ("Circuit", "Circuit", "Contact Form"),
         ("Mounting Type", "Mounting Type"), ("Force", "Operating Force"), ("Current Rating", "Current Rating", "Contact Current"),

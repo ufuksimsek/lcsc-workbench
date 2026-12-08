@@ -2,6 +2,20 @@
 
 All notable changes to **LCSC Workbench for Altium Designer** are documented here.
 
+## v0.1.16-beta
+
+### Added
+- **Live JLCPCB catalog mode by default (`backend/jlcpcb_live.py`)**: queries JLCPCB's live SMT component catalog (`selectSmtComponentList/v2`) directly for category browsing, search, `Basic only`, `Package`, `Manufacturer`, `JLCPCB class`, `Stock ↓`, and `Price ↑` sorting so part counts, ordering, stock levels, and newly stocked parts match `jlcpcb.com/parts` 1:1.
+- **Live batch stock overlay for local parametric queries**: when using numeric/unit range filters, value/tolerance filters, custom attribute facets, or `★ Favorites`, visible page stock and unit prices are refreshed in a single batch request against EasyEDA's `getSmtPartInfo` endpoint and synced back into the local SQLite cache (with automatic offline fallback).
+- **Direct Altium import & datasheet support for live-only parts**: parts returned from live JLCPCB that are not yet present in the local `jlcparts` snapshot can be added to `LCSC.IntLib` and have their datasheets opened seamlessly.
+- **Live status & subcategory count sync (`panel.js`)**: displays `Live JLCPCB stock` / `Local filters · Live JLCPCB stock` / offline fallback status in the footer and updates subcategory dropdown counts to match live totals.
+
+### Fixed
+- **Local catalog category recovery & consolidation (`backend/catalog.py`)**: merges legacy/translated duplicate parent categories (`Power Supply Chip`, `ADC/DAC/Data Conversion`, `Triode/MOS Tube/Transistor`, etc.), recovers ~95% of parts previously stuck under `Uncategorized` and `Global Sourcing Parts` from description suffixes and attributes, backfills passive values (`Resistance` / `Capacitance` / `Inductance`), and migrates existing local SQLite databases automatically.
+- **Non-ASCII & HTML-entity symbol names in Altium imports (`normalize-export.cjs`, `altium.py`)**: strips HTML entities and non-ASCII characters from `LIBREFERENCE`, preserves `SectionKeys` links, and writes normalized `.SchLib` files atomically.
+- **Recommended filters for `Data Acquisition` (`category_filters.py`)**: maps `Data Acquisition` to the converter filter profile.
+- **Developer deploy target auto-detection (`Dev-Deploy.ps1`)**: resolves the active installed `DataRoot` from `backend.json` automatically when `-DataRoot` is omitted.
+
 ## v0.1.15-beta
 
 ### Added
