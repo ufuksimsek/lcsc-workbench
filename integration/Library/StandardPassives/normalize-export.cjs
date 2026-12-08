@@ -144,17 +144,18 @@ if (header.length < 4) throw new Error('Invalid schematic library header');
 const headerEnd = 4 + header.readUInt32LE(0);
 if (headerEnd > header.length) throw new Error('Invalid schematic library header');
 let headerFields = parameters(header.subarray(0, headerEnd));
-const needsRefFix = !fold(oldRef).endsWith(`__${code}`);
+const suffix = `__${code}`;
+const baseRef = oldRef.replace(new RegExp(`_{1,2}${code}$`, 'i'), '')
+  .replace(/&#(?:\d+|x[\da-f]+);/gi, '')
+  .replace(/[^\x20-\x7e]|\|/g, '')
+  .trim() || code;
+const targetRef = baseRef.slice(0, 255 - suffix.length).trimEnd() + suffix;
+const utf8Ref = lookup(compFields, '%UTF8%LIBREFERENCE');
+const needsRefFix = targetRef !== oldRef || (utf8Ref !== undefined && utf8Ref !== targetRef);
 const needsFontFix = lookup(headerFields, 'FONTIDCOUNT') === '1' && lookup(headerFields, 'SIZE1') === '4';
 
-let targetRef = oldRef;
 if (needsRefFix || needsFontFix) {
   if (needsRefFix) {
-    const singleSuffix = new RegExp(`_${code}$`, 'i');
-    const stripped = oldRef.replace(singleSuffix, '').replace(/[|\0]/g, '').trim() || code;
-    const maxBase = Math.max(1, 255 - code.length - 2);
-    targetRef = `${stripped.slice(0, maxBase)}__${code}`;
-
     let nextCompFields = setField(compFields, 'LIBREFERENCE', targetRef);
     if (lookup(nextCompFields, 'DESIGNITEMID') !== undefined) {
       nextCompFields = setField(nextCompFields, 'DESIGNITEMID', targetRef);
@@ -165,7 +166,7 @@ if (needsRefFix || needsFontFix) {
     dataEntry.size = nextData.length;
 
     headerFields = setField(headerFields, 'LIBREF0', targetRef);
-    if (targetRef !== sectionKey) {
+    if (targetRef !== sectionKey || CFB.find(library, '/SectionKeys')) {
       setStream(library, 'SectionKeys', textFrame(`|KeyCount=1|LibRef0=${targetRef}|SectionKey0=${sectionKey}`));
     }
   }
@@ -185,7 +186,13 @@ if (needsRefFix || needsFontFix) {
   const verifyRef = verify?.content?.subarray(4, 4 + verifySize).toString('latin1')
     .match(/\|LIBREFERENCE=([^|\x00]+)/i)?.[1];
   if (verifyRef !== targetRef) throw new Error('Could not normalize exported schematic symbol.');
-  fs.writeFileSync(schPath, output);
+  const temporary = `${schPath}.tmp-${process.pid}`;
+  fs.writeFileSync(temporary, output, { flag: 'wx' });
+  try {
+    fs.renameSync(temporary, schPath);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
 }
 
 console.log(targetRef);

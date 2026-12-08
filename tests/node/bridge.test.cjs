@@ -115,6 +115,39 @@ test('normalize-export normalizes npnp 3.x exports without __CODE suffix and pre
   }
 });
 
+test('normalize-export keeps the schematic index and PCB link valid for C37208', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lcsc-wb-norm-'));
+  try {
+    const sch = path.join(dir, 'C37208_2.54-1x6P__.SchLib');
+    const sectionKey = '2.54-1x6P____C37208';
+    const modelName = 'HDR-TH_6P-P2.54-V-M-1__C37208';
+    const oldRef = '2.54-1x6P&#30452;&#x9478;__C37208';
+    writeSyntheticSchLib(sch, { libRef: oldRef, sectionKey, modelName });
+    const original = CFB.read(sch, { type: 'file' });
+    CFB.utils.cfb_add(original, 'SectionKeys', textFrame(`|KeyCount=1|LibRef0=${oldRef}|SectionKey0=${sectionKey}`), { unsafe: true });
+    CFB.writeFile(original, sch);
+
+    const normalize = () => cp.execFileSync(process.execPath, [normalizer, 'C37208', sch], { encoding: 'utf8' }).trim();
+    assert.equal(normalize(), '2.54-1x6P__C37208');
+    const normalized = fs.readFileSync(sch);
+    assert.equal(normalize(), '2.54-1x6P__C37208');
+    assert.deepEqual(fs.readFileSync(sch), normalized);
+
+    const merged = path.join(dir, 'LCSC.SchLib');
+    schematicLibrary([sch], merged);
+    const library = CFB.read(merged, { type: 'file' });
+    const header = CFB.find(library, '/FileHeader').content.toString('latin1');
+    const keys = CFB.find(library, '/SectionKeys').content.toString('latin1');
+    const symbol = CFB.find(library, `/${sectionKey}/Data`).content.toString('latin1');
+    assert.ok(header.includes('|LIBREF0=2.54-1x6P__C37208|'));
+    assert.ok(keys.includes(`|LibRef0=2.54-1x6P__C37208|SectionKey0=${sectionKey}`));
+    assert.ok(symbol.includes('|LIBREFERENCE=2.54-1x6P__C37208|'));
+    assert.ok(symbol.includes(`|MODELNAME=${modelName}|`));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('normalize-export rejects mismatched LCSC codes and mismatched footprints', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lcsc-wb-bad-'));
   try {

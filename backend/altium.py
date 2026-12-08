@@ -154,23 +154,18 @@ def integration():
     return Path(node), worker, queue, converter, root
 
 
-def symbol_reference(node, worker, source):
-    code = """
-        const cfb = require(process.argv[1]);
-        const lib = cfb.read(process.argv[2], {type: 'file'});
-        const data = lib.FileIndex.filter(e => e.name === 'Data');
-        if (data.length !== 1) throw Error('Expected one schematic symbol');
-        const recordSize = data[0].content.readUInt32LE(0) & 0xffffff;
-        const ref = data[0].content.subarray(4, recordSize + 4).toString('latin1')
-          .match(/\\|LIBREFERENCE=([^|\\x00]+)/i)?.[1];
-        if (!ref) throw Error('Missing schematic reference');
-        console.log(ref);
-    """
-    result = subprocess.run(
-        [str(node), "-e", code, str(worker.parent / "node_modules" / "cfb"), str(source)],
-        check=True, capture_output=True, text=True, timeout=10, creationflags=NO_WINDOW
+def normalize_source(node, worker, code, schematic, footprint=None):
+    normalizer = worker.parent / "normalize-export.cjs"
+    args = [str(node), str(normalizer), code, str(schematic), *([str(footprint)] if footprint else [])]
+    check = subprocess.run(
+        args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=15, creationflags=NO_WINDOW,
     )
-    return result.stdout.strip()
+    if check.returncode:
+        detail = check.stderr.strip().splitlines()
+        message = next((line.split("Error: ", 1)[1] for line in detail if "Error: " in line), "")
+        raise RuntimeError(message or "The converter returned a different LCSC part.")
+    return check.stdout.strip()
 
 
 def worker_command(*args):
@@ -262,17 +257,9 @@ def export_sources(part, temp_dir, converter, node, worker, schematic_only=False
     if result.returncode or len(schematic) != 1 or len(footprint) != (0 if schematic_only else 1):
         error = result.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(error[-450:] if error else "Could not load the EasyEDA symbol or footprint.")
-    normalizer = worker.parent / "normalize-export.cjs"
-    args = [str(node), str(normalizer), code, str(schematic[0]), *([str(footprint[0])] if footprint else [])]
-    check = subprocess.run(
-        args, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=15, creationflags=NO_WINDOW,
-    )
-    if check.returncode:
-        detail = check.stderr.strip().splitlines()
-        message = next((line.split("Error: ", 1)[1] for line in detail if "Error: " in line), "")
-        raise RuntimeError(message or "The converter returned a different LCSC part.")
-    return schematic[0], footprint[0] if footprint else None
+    pcb = footprint[0] if footprint else None
+    reference = normalize_source(node, worker, code, schematic[0], pcb)
+    return schematic[0], pcb, reference
 
 
 def replace_file(source, target):
@@ -301,8 +288,9 @@ def add_part(part, notify=lambda _message: None, dry_run=False, reimport=False):
     if dry_run or reimport or not (schematic.is_file() and footprint.is_file()):
         notify(f"Downloading {code} {'symbol' if model else 'symbol and footprint'}…")
         with tempfile.TemporaryDirectory(prefix="lcsc-workbench-") as temp:
-            src_sch, src_pcb = export_sources(part, Path(temp), converter, node, worker, schematic_only=bool(model))
-            reference = symbol_reference(node, worker, src_sch)
+            src_sch, src_pcb, reference = export_sources(
+                part, Path(temp), converter, node, worker, schematic_only=bool(model)
+            )
             if dry_run:
                 return f"Test import completed for {code} ({reference})."
             if reimport:
@@ -316,7 +304,8 @@ def add_part(part, notify=lambda _message: None, dry_run=False, reimport=False):
                 copy_new(src_sch, schematic)
                 if src_pcb is not None:
                     copy_new(src_pcb, footprint)
-    reference = symbol_reference(node, worker, schematic)
+    else:
+        reference = normalize_source(node, worker, code, schematic)
     if not reference.upper().endswith(f"__{code}"):
         raise RuntimeError("The source symbol has a different LCSC code.")
 
