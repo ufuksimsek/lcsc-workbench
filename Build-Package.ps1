@@ -22,9 +22,11 @@ if (!$AltiumSystemDir) {
     if (!$AltiumSystemDir) { $AltiumSystemDir = Join-Path $env:ProgramFiles 'Altium\AD26\System' }
 }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
-$package = Join-Path $OutputDirectory 'LCSC-Workbench-v0.1.17-beta'
+$version = '0.1.18-beta'
+$package = Join-Path $OutputDirectory "LCSC-Workbench-v$version"
 $archive = "$package.zip"
-if ((Test-Path -LiteralPath $package) -or (Test-Path -LiteralPath $archive)) {
+$setupExe = "$package-Setup.exe"
+if ((Test-Path -LiteralPath $package) -or (Test-Path -LiteralPath $archive) -or (Test-Path -LiteralPath $setupExe)) {
     throw 'Choose an output directory that does not already contain this version.'
 }
 foreach ($dll in 'Altium.SDK.dll','Altium.SDK.Interfaces.dll','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll') {
@@ -91,3 +93,27 @@ Compress-Archive -LiteralPath $package -DestinationPath $archive
 (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($archive) |
     Set-Content -LiteralPath "$archive.sha256" -Encoding ascii
 Write-Host "Built $archive"
+
+$setupProject = Join-Path $PSScriptRoot 'installer\WorkbenchSetup.csproj'
+if (Test-Path -LiteralPath $setupProject -PathType Leaf) {
+    $setupIntermediate = Join-Path $build 'setup-obj'
+    $setupBuildOut = Join-Path $build 'setup-build'
+    $setupOut = Join-Path $build 'setup-bin'
+    & $Dotnet publish $setupProject -c Release -r win-x64 --no-self-contained -o $setupOut `
+        "-p:BaseIntermediateOutputPath=$setupIntermediate/" `
+        "-p:BaseOutputPath=$setupBuildOut/" `
+        "-p:PayloadZipPath=$archive" `
+        "-p:SetupVersion=$version" `
+        -nologo
+    if ($LASTEXITCODE -ne 0) { throw 'GUI Setup installer build failed.' }
+    $publishedExe = Join-Path $setupOut 'LCSCWorkbenchSetup.exe'
+    if (!(Test-Path -LiteralPath $publishedExe -PathType Leaf)) {
+        throw "Expected setup executable at $publishedExe."
+    }
+    Copy-Item -LiteralPath $publishedExe -Destination $setupExe -Force
+    (Get-FileHash -LiteralPath $setupExe -Algorithm SHA256).Hash.ToLowerInvariant() + '  ' + [IO.Path]::GetFileName($setupExe) |
+        Set-Content -LiteralPath "$setupExe.sha256" -Encoding ascii
+    Write-Host "Built $setupExe"
+}
+
+Remove-Item -LiteralPath $build -Recurse -Force -ErrorAction SilentlyContinue

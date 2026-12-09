@@ -24,7 +24,44 @@ CHIP_SIZES = {
     "01005": "0402", "0201": "0603", "0402": "1005", "0603": "1608",
     "0805": "2012", "1206": "3216", "1210": "3225", "2512": "6432",
 }
-PASSIVES = {"Direnç": "Resistors", "Kondansatör": "Capacitors", "Bobin": "Inductors"}
+PASSIVES = {
+    "Direnç": "Resistors", "Resistors": "Resistors",
+    "Kondansatör": "Capacitors", "Capacitors": "Capacitors",
+    "Bobin": "Inductors", "Inductors": "Inductors",
+}
+DEFAULT_RESISTOR_STYLE = "iec"
+DEFAULT_PASSIVE_SPAN = "300"
+
+
+def passive_category(part):
+    family = str(part.get("family") or "")
+    sub = str(part.get("subcategory") or "")
+    desc = str(part.get("description") or "")
+    if family in PASSIVES:
+        return PASSIVES[family]
+    if "ferrite bead" in sub.lower() or (family == "Filters" and "ferrite bead" in desc.lower()):
+        return "FerriteBeads"
+    return ""
+
+
+def passive_display_value(part, category):
+    val = str(part.get("display_value") or "").strip()
+    if val:
+        return val
+    specs = part.get("specs") or {}
+    if not isinstance(specs, dict):
+        return ""
+    lookup_keys = {
+        "Resistors": ("Resistance",),
+        "Capacitors": ("Capacitance",),
+        "Inductors": ("Inductance",),
+        "FerriteBeads": ("Impedance @ Frequency", "Impedance"),
+    }.get(category, ())
+    for key in lookup_keys:
+        found = str(specs.get(key) or "").strip()
+        if found and found != "-":
+            return found
+    return ""
 
 
 def preferences():
@@ -43,6 +80,12 @@ def settings():
         queue / "active-intlib.json", library / "LCSC.LibPkg",
         library / "Project Outputs for LCSC" / "LCSC.IntLib", current,
     ))
+    resistor_style = saved.get("resistor_style", DEFAULT_RESISTOR_STYLE).strip().lower()
+    if resistor_style not in ("iec", "ieee", "lcsc"):
+        resistor_style = DEFAULT_RESISTOR_STYLE
+    passive_span = saved.get("passive_span", DEFAULT_PASSIVE_SPAN).strip()
+    if passive_span not in ("300", "400"):
+        passive_span = DEFAULT_PASSIVE_SPAN
     return {
         "publications": str(publications),
         "defaultPublications": str(DEFAULT_PUBLICATIONS),
@@ -50,6 +93,10 @@ def settings():
         "libraryLocationLocked": locked,
         "footprints": saved.get("footprints", str(DEFAULT_FOOTPRINTS)),
         "defaultFootprints": str(DEFAULT_FOOTPRINTS),
+        "resistorStyle": resistor_style,
+        "defaultResistorStyle": DEFAULT_RESISTOR_STYLE,
+        "passiveSpan": passive_span,
+        "defaultPassiveSpan": DEFAULT_PASSIVE_SPAN,
     }
 
 
@@ -98,11 +145,21 @@ def save_settings(data):
     footprints = data.get("footprints", current["footprints"])
     if footprints not in (current["footprints"], current["defaultFootprints"]):
         footprints = str(selected_directory(footprints, "standard footprints"))
+    resistor_style = str(data.get("resistorStyle", current["resistorStyle"])).strip().lower()
+    if resistor_style not in ("iec", "ieee", "lcsc"):
+        raise ValueError("Choose IEC, IEEE, or LCSC original for passive schematic symbols.")
+    passive_span = str(data.get("passiveSpan", current["passiveSpan"])).strip()
+    if passive_span not in ("300", "400"):
+        raise ValueError("Choose 300 mil or 400 mil for the passive symbol size.")
     saved = {}
     if publications != current["defaultPublications"]:
         saved["publications"] = publications
     if footprints != current["defaultFootprints"]:
         saved["footprints"] = footprints
+    if resistor_style != DEFAULT_RESISTOR_STYLE:
+        saved["resistor_style"] = resistor_style
+    if passive_span != DEFAULT_PASSIVE_SPAN:
+        saved["passive_span"] = passive_span
     SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
     config = configparser.ConfigParser(interpolation=None)
     config["Library"] = saved
@@ -155,12 +212,22 @@ def integration():
     return Path(node), worker, queue, converter, root
 
 
-def normalize_source(node, worker, code, schematic, footprint=None):
+def clean_designator(value):
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,14}\??", raw):
+        raise ValueError("Designator must start with a letter and use only letters, digits, or '_' (e.g. U?, IC?, J?).")
+    return raw if raw.endswith("?") else raw + "?"
+
+
+def normalize_source(node, worker, code, schematic, footprint=None, designator=""):
     normalizer = worker.parent / "normalize-export.cjs"
     args = [str(node), str(normalizer), code, str(schematic), *([str(footprint)] if footprint else [])]
+    env = {**os.environ, "LCSC_CUSTOM_DESIGNATOR": designator or ""}
     check = subprocess.run(
         args, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=15, creationflags=NO_WINDOW,
+        timeout=15, creationflags=NO_WINDOW, env=env,
     )
     if check.returncode:
         detail = check.stderr.strip().splitlines()
@@ -247,7 +314,7 @@ def copy_new(source, target):
             raise RuntimeError(f"The source file is empty ({target.name}).") from None
 
 
-def export_sources(part, temp_dir, converter, node, worker, schematic_only=False):
+def export_sources(part, temp_dir, converter, node, worker, schematic_only=False, designator=""):
     code = part["code"].upper()
     result = subprocess.run(
         [str(converter), "altium", code, "-o", str(temp_dir), "--language", "en",
@@ -260,7 +327,7 @@ def export_sources(part, temp_dir, converter, node, worker, schematic_only=False
         error = result.stderr.decode("utf-8", errors="replace").strip()
         raise RuntimeError(error[-450:] if error else "Could not load the EasyEDA symbol or footprint.")
     pcb = footprint[0] if footprint else None
-    reference = normalize_source(node, worker, code, schematic[0], pcb)
+    reference = normalize_source(node, worker, code, schematic[0], pcb, designator=designator)
     return schematic[0], pcb, reference
 
 
@@ -273,16 +340,19 @@ def replace_file(source, target):
         temp.unlink(missing_ok=True)
 
 
-def add_part(part, notify=lambda _message: None, dry_run=False, reimport=False, place_after=False):
+def add_part(part, notify=lambda _message: None, dry_run=False, reimport=False, place_after=False, designator=""):
     if not CODE.fullmatch(part["code"]):
         raise ValueError("Invalid LCSC code.")
+    custom_designator = clean_designator(designator)
     node, worker, queue, converter, root = integration()
     code = part["code"].upper()
     if not dry_run and not reimport and code in installed():
         if place_after:
             return {"message": place_part(code)}
         return f"{code} is already in LCSC.IntLib."
-    category = PASSIVES.get(part["family"], "")
+    category = passive_category(part)
+    current_settings = settings()
+    display_value = passive_display_value(part, category) if category else ""
     prefix = re.sub(r"[^A-Za-z0-9_.+-]", "_", part["mpn"]).strip(".")[:85] or code
     basename = f"{code}_{prefix}"
     schematic = root / "SchLib" / f"{basename}.SchLib"
@@ -293,7 +363,8 @@ def add_part(part, notify=lambda _message: None, dry_run=False, reimport=False, 
         notify(f"Downloading {code} {'symbol' if model else 'symbol and footprint'}…")
         with tempfile.TemporaryDirectory(prefix="lcsc-workbench-") as temp:
             src_sch, src_pcb, reference = export_sources(
-                part, Path(temp), converter, node, worker, schematic_only=bool(model)
+                part, Path(temp), converter, node, worker,
+                schematic_only=bool(model), designator=custom_designator,
             )
             if dry_run:
                 return f"Test import completed for {code} ({reference})."
@@ -309,7 +380,7 @@ def add_part(part, notify=lambda _message: None, dry_run=False, reimport=False, 
                 if src_pcb is not None:
                     copy_new(src_pcb, footprint)
     else:
-        reference = normalize_source(node, worker, code, schematic)
+        reference = normalize_source(node, worker, code, schematic, designator=custom_designator)
     if not reference.upper().endswith(f"__{code}"):
         raise RuntimeError("The source symbol has a different LCSC code.")
 
@@ -319,7 +390,9 @@ def add_part(part, notify=lambda _message: None, dry_run=False, reimport=False, 
     pending.write_text(
         f"[Job]\nCode={code}\nSymbol={reference}\nCategory={category}\n"
         f"Description={description}\nPartCount=1\nSchLib={schematic}\nPcbLib={footprint}\n"
-        f"StandardModel={model}\nReimport={1 if reimport else 0}\nPlaceAfterAdd={1 if place_after else 0}\n",
+        f"StandardModel={model}\nReimport={1 if reimport else 0}\nPlaceAfterAdd={1 if place_after else 0}\n"
+        f"ResistorStyle={current_settings['resistorStyle']}\nPassiveSpan={current_settings['passiveSpan']}\n"
+        f"DisplayValue={display_value}\nDesignator={custom_designator}\n",
         encoding="utf-8",
     )
     pending.rename(request)

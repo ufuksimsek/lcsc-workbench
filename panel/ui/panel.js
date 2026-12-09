@@ -73,11 +73,13 @@ const cadZoom = $("cad-zoom");
 let requestId = 0;
 let searchId = 0;
 let facetId = 0;
+let countId = 0;
 let recommendationsId = 0;
 let recommendations = [];
 let quickFacet = null;
 let searchTimer;
 let facetTimer;
+let countTimer;
 let page = 0;
 let total = 0;
 let facetPage = 0;
@@ -219,6 +221,7 @@ async function boot() {
     }
     $("family").value = familyGroups.has(lastFamily) ? lastFamily : "";
     restoreCategoryFilters();
+    loadRecommendations();
     renderChips();
     if (summary.libraryError) setStatus(summary.libraryError);
     await search();
@@ -602,12 +605,60 @@ function selectPart(part, row) {
     renderPartActions(actions, part);
     heading.append(title, actions);
     const overview = make("dl", "", "info-grid");
+    const designatorWrap = make("div", "", "designator-cell");
+    const designatorInput = make("input", "", "designator-input");
+    designatorInput.type = "text";
+    designatorInput.setAttribute("list", "designator-presets");
+    designatorInput.maxLength = 16;
+    designatorInput.placeholder = "…";
+    designatorInput.spellcheck = false;
+    designatorInput.autocomplete = "off";
+    designatorInput.setAttribute("aria-label", "Schematic designator");
+    designatorInput.title = "Schematic designator (e.g. U?, IC?, J?). Edit before Add / Re-import.";
+    const designatorOrigin = make("span", "", "designator-origin");
+    designatorWrap.append(designatorInput, designatorOrigin);
+    selected.defaultDesignator = "";
+    selected.customDesignator = "";
+    const syncDesignatorHint = () => {
+        const val = designatorInput.value.trim();
+        const def = selected.defaultDesignator;
+        if (def && val && val.toUpperCase() !== def.toUpperCase()) {
+            designatorOrigin.textContent = `(LCSC: ${def})`;
+        } else {
+            designatorOrigin.textContent = "";
+        }
+    };
+    designatorInput.addEventListener("input", () => {
+        const raw = designatorInput.value.trim();
+        selected.customDesignator = raw && raw.toUpperCase() !== selected.defaultDesignator.toUpperCase() ? raw : "";
+        syncDesignatorHint();
+    });
+    designatorInput.addEventListener("blur", () => {
+        const raw = designatorInput.value.trim();
+        if (raw && !raw.endsWith("?") && /^[A-Za-z][A-Za-z0-9_]{0,14}$/.test(raw)) {
+            designatorInput.value = raw + "?";
+        }
+        const normalized = designatorInput.value.trim();
+        selected.customDesignator = normalized && normalized.toUpperCase() !== selected.defaultDesignator.toUpperCase() ? normalized : "";
+        syncDesignatorHint();
+    });
+    selected.setDefaultDesignator = (value) => {
+        selected.defaultDesignator = value || "";
+        designatorInput.placeholder = value || "U?";
+        if (!selected.customDesignator && value) {
+            designatorInput.value = value;
+        }
+        syncDesignatorHint();
+    };
     const renderOverview = () => {
         overview.replaceChildren();
         const currentExisting = library[part.code];
         const items = [["MPN", part.mpn], ["Package", part.package], ["JLCPCB class", part.part_class],
             ["Category", part.subcategory], ["PCB model", currentExisting?.models?.join(", ")], ["Description", part.description]];
         for (const [label, value] of items) if (value) overview.append(make("dt", label), make("dd", value));
+        const desigDd = make("dd");
+        desigDd.append(designatorWrap);
+        overview.append(make("dt", "Designator"), desigDd);
     };
     selected.refreshOverview = renderOverview;
     renderOverview();
@@ -616,8 +667,12 @@ function selectPart(part, row) {
     link.href = `https://www.lcsc.com/product-detail/${part.code}.html`;
     link.target = "_blank";
     link.rel = "noopener";
-    const gallery = make("div");
-    detail.replaceChildren(heading, overview, productSpecifications(part.specs), gallery, live, link);
+    const mediaRow = make("div", "", "detail-media-row");
+    const gallery = make("div", "", "detail-gallery");
+    const pricing = make("div", "", "detail-pricing");
+    pricing.append(live, link);
+    mediaRow.append(gallery, pricing);
+    detail.replaceChildren(heading, overview, productSpecifications(part.specs), mediaRow);
     detail.scrollTop = 0;
     rpc("live", { code: part.code }).then(data => {
         if (active !== selected) return;
@@ -670,6 +725,7 @@ function renderCadSymbol(code) {
         nav.hidden = true;
         setDrawing("cad-symbol", cadSymbols[0] || null, `${code} · Symbol`);
     }
+    renderPinCrossProbe();
 }
 
 $("cad-symbol-prev").onclick = () => {
@@ -686,10 +742,16 @@ $("cad-symbol-next").onclick = () => {
 };
 
 function closeCad() {
+    cancelModel3dPrefetch();
     stopCadModel();
     setCadMode(false);
     cadSymbols = [];
     cadSymbolIndex = 0;
+    cadSymbolPins = [];
+    cadFootprintPads = null;
+    hoveredPinNum = lockedPinNum = null;
+    closePinList();
+    renderPinCrossProbe();
     $("cad-symbol-caption").textContent = "Symbol";
     $("cad-symbol-nav").hidden = true;
     if (cadZoom.open) cadZoom.close();
@@ -701,34 +763,991 @@ function closeCad() {
     for (const id of ["cad-symbol", "cad-footprint"]) setDrawing(id, null, "");
 }
 
+function attachPanZoom(stage, { maxScale = 14, onChange = null, onClick = null, panButtons = [0] } = {}) {
+    let scale = 1, tx = 0, ty = 0;
+    let drag = null;
+    let suppressClick = false;
+    let suppressContext = false;
+    const getImg = () => stage.querySelector("img");
+    const apply = () => {
+        const img = getImg();
+        scale = Math.max(1, Math.min(maxScale, scale));
+        if (!img || scale <= 1.005) {
+            scale = 1;
+            tx = 0;
+            ty = 0;
+            if (img) {
+                img.style.width = "";
+                img.style.height = "";
+                img.style.transform = "";
+            }
+        } else {
+            const w = stage.clientWidth || 1;
+            const h = stage.clientHeight || 1;
+            tx = Math.min(0, Math.max(w * (1 - scale), tx));
+            ty = Math.min(0, Math.max(h * (1 - scale), ty));
+            img.style.width = `${scale * 100}%`;
+            img.style.height = `${scale * 100}%`;
+            img.style.transform = `translate(${tx.toFixed(1)}px, ${ty.toFixed(1)}px)`;
+        }
+        stage.classList.toggle("is-zoomed", scale > 1.005);
+        onChange?.(scale);
+    };
+    const zoomAt = (factor, clientX, clientY) => {
+        if (!getImg()) return;
+        const rect = stage.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const mx = clientX !== undefined ? clientX - rect.left : rect.width / 2;
+        const my = clientY !== undefined ? clientY - rect.top : rect.height / 2;
+        const ux = (mx - tx) / scale;
+        const uy = (my - ty) / scale;
+        scale = Math.max(1, Math.min(maxScale, scale * factor));
+        tx = mx - ux * scale;
+        ty = my - uy * scale;
+        apply();
+    };
+    const reset = () => {
+        scale = 1;
+        tx = 0;
+        ty = 0;
+        apply();
+    };
+    stage.addEventListener("wheel", event => {
+        if (!getImg()) return;
+        event.preventDefault();
+        zoomAt(event.deltaY < 0 ? 1.24 : 1 / 1.24, event.clientX, event.clientY);
+    }, { passive: false });
+    stage.addEventListener("pointerdown", event => {
+        if (!event.isPrimary || !panButtons.includes(event.button) || !getImg() || scale <= 1.005) return;
+        drag = { x: event.clientX, y: event.clientY, tx, ty, moved: false, button: event.button };
+        stage.setPointerCapture(event.pointerId);
+        stage.classList.add("is-dragging");
+        event.preventDefault();
+    });
+    stage.addEventListener("pointermove", event => {
+        if (!drag || !stage.hasPointerCapture(event.pointerId)) return;
+        const dx = event.clientX - drag.x;
+        const dy = event.clientY - drag.y;
+        if (!drag.moved && Math.hypot(dx, dy) > 4) drag.moved = true;
+        if (drag.moved) {
+            tx = drag.tx + dx;
+            ty = drag.ty + dy;
+            apply();
+        }
+    });
+    const endDrag = () => {
+        if (drag?.moved) {
+            if (drag.button === 0) suppressClick = true;
+            if (drag.button === 2) suppressContext = true;
+        }
+        drag = null;
+        stage.classList.remove("is-dragging");
+    };
+    stage.addEventListener("pointerup", endDrag);
+    stage.addEventListener("lostpointercapture", endDrag);
+    stage.addEventListener("contextmenu", event => {
+        if (suppressContext) {
+            suppressContext = false;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        }
+    });
+    stage.addEventListener("dblclick", event => {
+        if (!getImg()) return;
+        event.preventDefault();
+        reset();
+    });
+    stage.addEventListener("click", event => {
+        if (suppressClick) {
+            suppressClick = false;
+            return;
+        }
+        onClick?.(event);
+    });
+    new ResizeObserver(apply).observe(stage);
+    return {
+        zoomAt,
+        reset,
+        getScale: () => scale,
+        getTransform: () => ({ scale, tx, ty }),
+        isDragging: () => Boolean(drag?.moved),
+    };
+}
+
+let cadSymbolPins = [];
+let cadFootprintPads = null;
+let hoveredPinNum = null;
+let lockedPinNum = null;
+
+const SVG_NS = "http://www.w3.org/2000/svg";
+const svgEl = (tag, attrs = {}) => {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
+    return node;
+};
+
+function pinTokens(value) {
+    return String(value || "").toUpperCase().split(/[,/\s]+/).filter(Boolean);
+}
+
+function pinsMatch(a, b) {
+    const sa = String(a || "").trim().toUpperCase();
+    const sb = String(b || "").trim().toUpperCase();
+    if (!sa || !sb) return false;
+    if (sa === sb) return true;
+    const ta = pinTokens(sa);
+    const tb = pinTokens(sb);
+    return ta.some(x => tb.includes(x));
+}
+
+function stageProjection(stage, panZoom, viewBox) {
+    if (!Array.isArray(viewBox) || viewBox.length !== 4) return null;
+    const [vbX, vbY, vbW, vbH] = viewBox;
+    const sw = stage.clientWidth;
+    const sh = stage.clientHeight;
+    if (!sw || !sh || vbW <= 0 || vbH <= 0) return null;
+    const { scale, tx, ty } = panZoom.getTransform();
+    const imgW = sw * scale;
+    const imgH = sh * scale;
+    const fit = Math.min(imgW / vbW, imgH / vbH);
+    const offX = tx + (imgW - vbW * fit) / 2;
+    const offY = ty + (imgH - vbH * fit) / 2;
+    return {
+        fit,
+        toPx: (x, y) => [offX + (x - vbX) * fit, offY + (y - vbY) * fit],
+        toSvg: (px, py) => [vbX + (px - offX) / fit, vbY + (py - offY) / fit],
+    };
+}
+
+function pointToSegDist(px, py, x1, y1, x2, y2) {
+    const dx = x2 - x1, dy = y2 - y1;
+    const len2 = dx * dx + dy * dy;
+    if (len2 <= 1e-6) return Math.hypot(px - x1, py - y1);
+    const t = Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / len2));
+    return Math.hypot(px - (x1 + dx * t), py - (y1 + dy * t));
+}
+
+function allSymbolPinsFlat() {
+    const out = [];
+    cadSymbolPins.forEach((part, partIdx) => {
+        for (const pin of part?.pins || []) {
+            if (pin?.num) out.push({ ...pin, partIdx });
+        }
+    });
+    return out;
+}
+
+function lookupPinInfo(pinNum) {
+    const all = allSymbolPinsFlat();
+    const onCur = all.find(p => p.partIdx === cadSymbolIndex && pinsMatch(p.num, pinNum));
+    if (onCur) return onCur;
+    return all.find(p => pinsMatch(p.num, pinNum)) || null;
+}
+
+function hitTestSymbolPin(clientX, clientY) {
+    const meta = cadSymbolPins[cadSymbolIndex];
+    if (!meta?.pins?.length) return null;
+    const stage = $("cad-symbol");
+    const proj = stageProjection(stage, symPanZoom, meta.viewBox);
+    if (!proj) return null;
+    const rect = stage.getBoundingClientRect();
+    const [sx, sy] = proj.toSvg(clientX - rect.left, clientY - rect.top);
+    const maxDist = Math.max(8, 15 / proj.fit);
+    let best = null;
+    let bestDist = maxDist;
+    for (const pin of meta.pins) {
+        const dx = pin.x2 - pin.x;
+        const dy = pin.y2 - pin.y;
+        const ex = pin.x2 + dx * 0.6;
+        const ey = pin.y2 + dy * 0.6;
+        const d = pointToSegDist(sx, sy, pin.x, pin.y, ex, ey);
+        if (d < bestDist) {
+            bestDist = d;
+            best = pin;
+        }
+    }
+    return best;
+}
+
+function hitTestFootprintPad(clientX, clientY) {
+    if (!cadFootprintPads?.pads?.length || !$("cad-model").hidden) return null;
+    const stage = $("cad-footprint");
+    const proj = stageProjection(stage, fpPanZoom, cadFootprintPads.viewBox);
+    if (!proj) return null;
+    const rect = stage.getBoundingClientRect();
+    const [sx, sy] = proj.toSvg(clientX - rect.left, clientY - rect.top);
+    const margin = Math.max(0.15, 7 / proj.fit);
+    let best = null;
+    let bestDist = Infinity;
+    for (const pad of cadFootprintPads.pads) {
+        if (!pad.num) continue;
+        const rad = -((pad.rot || 0) * Math.PI) / 180;
+        const dx = sx - pad.x;
+        const dy = sy - pad.y;
+        const lx = dx * Math.cos(rad) - dy * Math.sin(rad);
+        const ly = dx * Math.sin(rad) + dy * Math.cos(rad);
+        const hw = pad.w / 2 + margin;
+        const hh = pad.h / 2 + margin;
+        if (Math.abs(lx) <= hw && Math.abs(ly) <= hh) {
+            const dist = Math.hypot(lx, ly);
+            if (dist < bestDist) {
+                bestDist = dist;
+                best = pad;
+            }
+        }
+    }
+    return best;
+}
+
+function renderPinCrossProbe() {
+    const symOverlay = $("cad-symbol-overlay");
+    const fpOverlay = $("cad-footprint-overlay");
+    const symTip = $("cad-symbol-pin-tip");
+    const fpTip = $("cad-footprint-pin-tip");
+    symOverlay.replaceChildren();
+    fpOverlay.replaceChildren();
+
+    const pinNum = hoveredPinNum ?? lockedPinNum;
+    const isLocked = hoveredPinNum === null && lockedPinNum !== null;
+    const color = isLocked ? "#fbbf24" : "#00d8ff";
+    const fill = isLocked ? "rgba(251, 191, 36, 0.24)" : "rgba(0, 216, 255, 0.24)";
+
+    for (const row of $("cad-pin-list").querySelectorAll(".cad-pin-row")) {
+        const match = pinNum !== null && pinsMatch(row.dataset.pin, pinNum);
+        row.classList.toggle("active", match && !isLocked);
+        row.classList.toggle("locked", match && isLocked);
+    }
+
+    if (!pinNum) {
+        symTip.hidden = true;
+        fpTip.hidden = true;
+        cadViewer?.setHighlightedPin?.(null, false);
+        return;
+    }
+
+    const info = lookupPinInfo(pinNum);
+    const pinLabel = info?.name ? `Pin ${pinNum} · ${info.name}` : `Pin ${pinNum}`;
+    const padLabel = info?.name ? `Pad ${pinNum} · ${info.name}` : `Pad ${pinNum}`;
+
+    const symMeta = cadSymbolPins[cadSymbolIndex];
+    const symProj = symMeta ? stageProjection($("cad-symbol"), symPanZoom, symMeta.viewBox) : null;
+    let matchedOnCurSym = false;
+    if (symProj) {
+        for (const pin of symMeta.pins || []) {
+            if (!pinsMatch(pin.num, pinNum)) continue;
+            matchedOnCurSym = true;
+            const [x1, y1] = symProj.toPx(pin.x, pin.y);
+            const [x2, y2] = symProj.toPx(pin.x2, pin.y2);
+            symOverlay.append(
+                svgEl("line", {
+                    x1, y1, x2, y2,
+                    stroke: color,
+                    "stroke-width": 10,
+                    "stroke-linecap": "round",
+                    opacity: 0.34,
+                }),
+                svgEl("line", {
+                    x1, y1, x2, y2,
+                    stroke: color,
+                    "stroke-width": 3,
+                    "stroke-linecap": "round",
+                }),
+                svgEl("circle", {
+                    cx: x1, cy: y1, r: 6.5,
+                    fill,
+                    stroke: color,
+                    "stroke-width": 2.2,
+                })
+            );
+        }
+    }
+    symTip.textContent = (!matchedOnCurSym && info && cadSymbols.length > 1)
+        ? `Part ${info.partIdx + 1} · ${pinLabel}`
+        : pinLabel;
+    symTip.classList.toggle("locked", isLocked);
+    symTip.hidden = false;
+
+    const in3d = !$("cad-model").hidden;
+    const fpProj = !in3d && cadFootprintPads ? stageProjection($("cad-footprint"), fpPanZoom, cadFootprintPads.viewBox) : null;
+    let matchedPad = false;
+    if (in3d && cadViewer?.setHighlightedPin) {
+        matchedPad = Boolean(cadViewer.setHighlightedPin(pinNum, isLocked));
+    } else if (fpProj) {
+        for (const pad of cadFootprintPads.pads || []) {
+            if (!pinsMatch(pad.num, pinNum)) continue;
+            matchedPad = true;
+            const [cx, cy] = fpProj.toPx(pad.x, pad.y);
+            const pw = Math.max(12, pad.w * fpProj.fit + 6);
+            const ph = Math.max(12, pad.h * fpProj.fit + 6);
+            const tf = Math.abs(pad.rot || 0) > 0.01 ? `rotate(${pad.rot} ${cx} ${cy})` : "";
+            const attrs = {
+                x: cx - pw / 2,
+                y: cy - ph / 2,
+                width: pw,
+                height: ph,
+                rx: 4,
+                ry: 4,
+                fill,
+                stroke: color,
+                "stroke-width": 2.4,
+            };
+            if (tf) attrs.transform = tf;
+            const haloAttrs = {
+                x: cx - pw / 2 - 3,
+                y: cy - ph / 2 - 3,
+                width: pw + 6,
+                height: ph + 6,
+                rx: 6,
+                ry: 6,
+                fill: "none",
+                stroke: color,
+                "stroke-width": 1.6,
+                opacity: 0.5,
+            };
+            if (tf) haloAttrs.transform = tf;
+            fpOverlay.append(svgEl("rect", haloAttrs), svgEl("rect", attrs));
+        }
+    }
+    if (matchedPad) {
+        fpTip.textContent = padLabel;
+        fpTip.classList.toggle("locked", isLocked);
+        fpTip.hidden = false;
+    } else {
+        fpTip.hidden = true;
+    }
+}
+
+function naturalPinCompare(a, b) {
+    const na = Number(a.num), nb = Number(b.num);
+    if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
+    return String(a.num).localeCompare(String(b.num), undefined, { numeric: true, sensitivity: "base" });
+}
+
+function closePinList() {
+    $("cad-pin-list").hidden = true;
+    $("cad-pins-btn").setAttribute("aria-pressed", "false");
+}
+
+function populatePinList() {
+    const btn = $("cad-pins-btn");
+    const box = $("cad-pin-list");
+    const pins = allSymbolPinsFlat().sort(naturalPinCompare);
+    if (!pins.length) {
+        btn.hidden = true;
+        closePinList();
+        return;
+    }
+    btn.textContent = `Pins (${pins.length})`;
+    btn.hidden = false;
+    const rowsWrap = make("div", "", "cad-pin-rows");
+    const renderRows = (filterText = "") => {
+        const needle = filterText.trim().toLowerCase();
+        rowsWrap.replaceChildren();
+        for (const pin of pins) {
+            if (needle && !`${pin.num} ${pin.name}`.toLowerCase().includes(needle)) continue;
+            const row = make("button", "", "cad-pin-row");
+            row.type = "button";
+            row.dataset.pin = pin.num;
+            row.append(make("strong", pin.num), make("span", pin.name || `Pin ${pin.num}`));
+            if (cadSymbols.length > 1) row.append(make("em", `P${pin.partIdx + 1}`));
+            row.onmouseenter = () => {
+                hoveredPinNum = pin.num;
+                renderPinCrossProbe();
+            };
+            row.onmouseleave = () => {
+                if (hoveredPinNum === pin.num) hoveredPinNum = null;
+                renderPinCrossProbe();
+            };
+            row.onclick = () => {
+                lockedPinNum = lockedPinNum === pin.num ? null : pin.num;
+                if (lockedPinNum && pin.partIdx !== cadSymbolIndex && active) {
+                    cadSymbolIndex = pin.partIdx;
+                    renderCadSymbol(active.part.code);
+                } else {
+                    renderPinCrossProbe();
+                }
+            };
+            rowsWrap.append(row);
+        }
+        renderPinCrossProbe();
+    };
+    box.replaceChildren();
+    if (pins.length > 8) {
+        const input = make("input", "", "cad-pin-filter");
+        input.type = "search";
+        input.placeholder = "Filter pins…";
+        input.oninput = () => renderRows(input.value);
+        box.append(input);
+    }
+    box.append(rowsWrap);
+    renderRows();
+}
+
+$("cad-pins-btn").onclick = () => {
+    const box = $("cad-pin-list");
+    const open = box.hidden;
+    box.hidden = !open;
+    $("cad-pins-btn").setAttribute("aria-pressed", String(open));
+    if (open) box.querySelector(".cad-pin-filter")?.focus();
+};
+
+function formatGridVal(v) {
+    return Number(v.toFixed(3)).toString();
+}
+
+function pickCadStep(candidates, pxPerUnit) {
+    let best = candidates[0];
+    for (const c of candidates) {
+        best = c;
+        if (c * pxPerUnit >= 14) break;
+    }
+    return best;
+}
+
+function applyAlignedGrid(gridEl, stepPx, majorMult, originX, originY) {
+    const majorPx = stepPx * majorMult;
+    const ox = (originX % majorPx).toFixed(2);
+    const oy = (originY % majorPx).toFixed(2);
+    const mx = (originX % stepPx).toFixed(2);
+    const my = (originY % stepPx).toFixed(2);
+    gridEl.style.backgroundSize = `${majorPx.toFixed(2)}px ${majorPx.toFixed(2)}px, ${majorPx.toFixed(2)}px ${majorPx.toFixed(2)}px, ${stepPx.toFixed(2)}px ${stepPx.toFixed(2)}px, ${stepPx.toFixed(2)}px ${stepPx.toFixed(2)}px`;
+    gridEl.style.backgroundPosition = `${ox}px ${oy}px, ${ox}px ${oy}px, ${mx}px ${my}px, ${mx}px ${my}px`;
+}
+
+function updateSymbolGrid(visible) {
+    const gridEl = $("cad-symbol-grid");
+    const metricsEl = $("cad-sym-metrics");
+    if (!visible) {
+        gridEl.hidden = true;
+        metricsEl.hidden = true;
+        return;
+    }
+    const symMeta = cadSymbolPins[cadSymbolIndex];
+    const proj = symMeta ? stageProjection($("cad-symbol"), symPanZoom, symMeta.viewBox) : null;
+    if (!proj) {
+        gridEl.hidden = true;
+        metricsEl.hidden = true;
+        return;
+    }
+    const unit100 = symMeta.gridUnit || 10;
+    const pxPerMil = (unit100 / 100) * proj.fit;
+    const stepMil = pickCadStep([25, 50, 100, 200, 400], pxPerMil);
+    const stepPx = stepMil * pxPerMil;
+    const anchor = symMeta.pins?.[0];
+    const [ox, oy] = anchor ? proj.toPx(anchor.x, anchor.y) : proj.toPx(0, 0);
+    gridEl.hidden = false;
+    applyAlignedGrid(gridEl, stepPx, 5, ox, oy);
+    metricsEl.textContent = `Grid ${stepMil} mil`;
+    metricsEl.hidden = false;
+}
+
+function updateFootprintGrid(visible) {
+    const gridEl = $("cad-footprint-grid");
+    const metricsEl = $("cad-fp-metrics");
+    if (!visible) {
+        gridEl.hidden = true;
+        metricsEl.hidden = true;
+        return;
+    }
+    const proj = cadFootprintPads ? stageProjection($("cad-footprint"), fpPanZoom, cadFootprintPads.viewBox) : null;
+    if (!proj) {
+        gridEl.hidden = true;
+        metricsEl.hidden = true;
+        return;
+    }
+    const metrics = cadFootprintPads.metrics || {};
+    const pitch = Number(metrics.pitch) || 0;
+    let candidates, anchorPad;
+    if (pitch > 0 && pitch <= 5.08) {
+        candidates = [pitch / 4, pitch / 2, pitch, pitch * 2, pitch * 4].filter(v => v >= 0.05);
+        anchorPad = cadFootprintPads.pads?.find(p => String(p.num).toUpperCase() === "1") || cadFootprintPads.pads?.[0];
+    } else {
+        candidates = [0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
+        anchorPad = null;
+    }
+    const stepMm = pickCadStep(candidates, proj.fit);
+    const stepPx = stepMm * proj.fit;
+    const [ox, oy] = anchorPad ? proj.toPx(anchorPad.x, anchorPad.y) : proj.toPx(0, 0);
+    gridEl.hidden = false;
+    applyAlignedGrid(gridEl, stepPx, 5, ox, oy);
+
+    const stepMil = stepMm / 0.0254;
+    const milStr = Math.abs(stepMil - Math.round(stepMil)) < 0.05 ? String(Math.round(stepMil)) : Number(stepMil.toFixed(1)).toString();
+    metricsEl.textContent = `Grid ${formatGridVal(stepMm)} mm (${milStr} mil)`;
+    metricsEl.hidden = false;
+}
+
+function sync2dZoomChrome() {
+    const symReady = !$("cad-symbol").classList.contains("is-disabled");
+    $("cad-sym-hint").hidden = !symReady;
+    updateSymbolGrid(symReady);
+
+    const fpReady = !$("cad-footprint").hidden && !$("cad-footprint").classList.contains("is-disabled");
+    $("cad-fp-hint").hidden = !fpReady;
+    $("cad-measure-btn").hidden = !fpReady || !cadFootprintPads;
+    updateFootprintGrid(fpReady);
+}
+
+const symPanZoom = attachPanZoom($("cad-symbol"), {
+    maxScale: 12,
+    onChange: () => {
+        sync2dZoomChrome();
+        renderPinCrossProbe();
+    },
+    onClick: event => {
+        const hit = hitTestSymbolPin(event.clientX, event.clientY);
+        lockedPinNum = hit ? (lockedPinNum === hit.num ? null : hit.num) : null;
+        renderPinCrossProbe();
+    },
+});
+
+$("cad-symbol").addEventListener("pointermove", event => {
+    if (symPanZoom.isDragging()) return;
+    const hit = hitTestSymbolPin(event.clientX, event.clientY);
+    $("cad-symbol").classList.toggle("is-pin-hover", Boolean(hit));
+    const next = hit ? hit.num : null;
+    if (next !== hoveredPinNum) {
+        hoveredPinNum = next;
+        renderPinCrossProbe();
+    }
+});
+$("cad-symbol").addEventListener("pointerleave", () => {
+    $("cad-symbol").classList.remove("is-pin-hover");
+    if (hoveredPinNum !== null) {
+        hoveredPinNum = null;
+        renderPinCrossProbe();
+    }
+});
+
+const fpPanZoom = attachPanZoom($("cad-footprint"), {
+    maxScale: 14,
+    onChange: () => {
+        sync2dZoomChrome();
+        renderPinCrossProbe();
+    },
+    onClick: event => {
+        const hit = hitTestFootprintPad(event.clientX, event.clientY);
+        lockedPinNum = hit ? (lockedPinNum === hit.num ? null : hit.num) : null;
+        if (lockedPinNum && active && cadSymbols.length > 1) {
+            const info = lookupPinInfo(lockedPinNum);
+            if (info && info.partIdx !== cadSymbolIndex) {
+                cadSymbolIndex = info.partIdx;
+                renderCadSymbol(active.part.code);
+                return;
+            }
+        }
+        renderPinCrossProbe();
+    },
+});
+
+$("cad-footprint").addEventListener("pointermove", event => {
+    if (fpPanZoom.isDragging()) return;
+    const hit = hitTestFootprintPad(event.clientX, event.clientY);
+    $("cad-footprint").classList.toggle("is-pin-hover", Boolean(hit));
+    const next = hit ? hit.num : null;
+    if (next !== hoveredPinNum) {
+        hoveredPinNum = next;
+        renderPinCrossProbe();
+    }
+});
+$("cad-footprint").addEventListener("pointerleave", () => {
+    $("cad-footprint").classList.remove("is-pin-hover");
+    if (hoveredPinNum !== null) {
+        hoveredPinNum = null;
+        renderPinCrossProbe();
+    }
+});
+
+let measureMeta = null;
+let measureSnapPoints = [];
+let measureSnapEnabled = true;
+const measureUnitModes = ["both", "mm", "mil"];
+let measureUnitIndex = 0;
+let measureStart = null;
+let measureCursor = null;
+let measurements = [];
+let measureGridInfo = { stepMm: 0.5, ax: 0, ay: 0 };
+
+function fmtMeasure(mm) {
+    const mode = measureUnitModes[measureUnitIndex];
+    const mil = mm / 0.0254;
+    if (mode === "mm") return `${mm.toFixed(3)} mm`;
+    if (mode === "mil") return `${mil.toFixed(1)} mil`;
+    return `${mm.toFixed(3)} mm (${mil.toFixed(1)} mil)`;
+}
+
+function fmtShortMeasure(mm) {
+    const mode = measureUnitModes[measureUnitIndex];
+    const mil = mm / 0.0254;
+    if (mode === "mil") return `${mil.toFixed(1)} mil`;
+    if (mode === "mm") return `${mm.toFixed(3)} mm`;
+    return `${mm.toFixed(3)} mm`;
+}
+
+function buildMeasureSnapPoints(meta) {
+    const pts = [{ x: 0, y: 0, label: "Origin (0, 0)", kind: "origin", prio: 1 }];
+    for (const pad of meta?.pads || []) {
+        const tag = pad.num ? `Pad ${pad.num}` : "Pad";
+        pts.push({ x: pad.x, y: pad.y, label: `${tag} center`, kind: "pad", prio: 0 });
+        const hw = (pad.w || 0) / 2;
+        const hh = (pad.h || 0) / 2;
+        const rad = ((pad.rot || 0) * Math.PI) / 180;
+        const cos = Math.cos(rad), sin = Math.sin(rad);
+        const addRel = (lx, ly, suffix) => {
+            pts.push({
+                x: pad.x + lx * cos - ly * sin,
+                y: pad.y + lx * sin + ly * cos,
+                label: `${tag} ${suffix}`,
+                kind: "edge",
+                prio: 2,
+            });
+        };
+        if (hw > 0.02 && hh > 0.02) {
+            addRel(-hw, 0, "edge");
+            addRel(hw, 0, "edge");
+            addRel(0, -hh, "edge");
+            addRel(0, hh, "edge");
+            addRel(-hw, -hh, "corner");
+            addRel(hw, -hh, "corner");
+            addRel(hw, hh, "corner");
+            addRel(-hw, hh, "corner");
+        }
+    }
+    for (const h of meta?.holes || []) {
+        pts.push({ x: h.x, y: h.y, label: "Hole center", kind: "pad", prio: 0 });
+        const r = (h.d || 0) / 2;
+        if (r > 0.02) {
+            pts.push({ x: h.x - r, y: h.y, label: "Hole edge", kind: "edge", prio: 2 });
+            pts.push({ x: h.x + r, y: h.y, label: "Hole edge", kind: "edge", prio: 2 });
+            pts.push({ x: h.x, y: h.y - r, label: "Hole edge", kind: "edge", prio: 2 });
+            pts.push({ x: h.x, y: h.y + r, label: "Hole edge", kind: "edge", prio: 2 });
+        }
+    }
+    return pts;
+}
+
+function updateModalGrid() {
+    const gridEl = $("cad-zoom-grid");
+    if (!cadZoom.open || !measureMeta) {
+        gridEl.hidden = true;
+        return;
+    }
+    const proj = stageProjection($("cad-zoom-image"), modalPanZoom, measureMeta.viewBox);
+    if (!proj) {
+        gridEl.hidden = true;
+        return;
+    }
+    const pitch = Number(measureMeta.metrics?.pitch) || 0;
+    let candidates, anchorPad;
+    if (pitch > 0 && pitch <= 5.08) {
+        candidates = [pitch / 8, pitch / 4, pitch / 2, pitch, pitch * 2, pitch * 4].filter(v => v >= 0.025);
+        anchorPad = measureMeta.pads?.find(p => String(p.num).toUpperCase() === "1") || measureMeta.pads?.[0];
+    } else {
+        candidates = [0.025, 0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
+        anchorPad = null;
+    }
+    const stepMm = pickCadStep(candidates, proj.fit);
+    const stepPx = stepMm * proj.fit;
+    const ax = anchorPad ? anchorPad.x : 0;
+    const ay = anchorPad ? anchorPad.y : 0;
+    measureGridInfo = { stepMm, ax, ay };
+    const [ox, oy] = proj.toPx(ax, ay);
+    gridEl.hidden = false;
+    applyAlignedGrid(gridEl, stepPx, 5, ox, oy);
+}
+
+function snapMeasurePoint(clientX, clientY, bypassSnap = false) {
+    if (!measureMeta) return null;
+    const stage = $("cad-zoom-image");
+    const proj = stageProjection(stage, modalPanZoom, measureMeta.viewBox);
+    if (!proj) return null;
+    const rect = stage.getBoundingClientRect();
+    const px = clientX - rect.left;
+    const py = clientY - rect.top;
+    const [sx, sy] = proj.toSvg(px, py);
+    if (measureSnapEnabled && !bypassSnap) {
+        let best = null;
+        let bestScore = Infinity;
+        for (const sp of measureSnapPoints) {
+            const [spx, spy] = proj.toPx(sp.x, sp.y);
+            const distPx = Math.hypot(spx - px, spy - py);
+            if (distPx <= 12) {
+                const score = distPx + sp.prio * 2.2;
+                if (score < bestScore) {
+                    bestScore = score;
+                    best = sp;
+                }
+            }
+        }
+        if (best) return { x: best.x, y: best.y, label: best.label, snapped: best.kind };
+        const { stepMm, ax, ay } = measureGridInfo;
+        if (stepMm > 0) {
+            const gx = ax + Math.round((sx - ax) / stepMm) * stepMm;
+            const gy = ay + Math.round((sy - ay) / stepMm) * stepMm;
+            const [gpx, gpy] = proj.toPx(gx, gy);
+            if (Math.hypot(gpx - px, gpy - py) <= 6) {
+                return { x: gx, y: gy, label: "Grid", snapped: "grid" };
+            }
+        }
+    }
+    return { x: sx, y: sy, label: "", snapped: "" };
+}
+
+function renderMeasureOverlay() {
+    const overlay = $("cad-zoom-overlay");
+    const readout = $("measure-readout");
+    overlay.replaceChildren();
+    if (!cadZoom.open || !measureMeta) {
+        readout.hidden = true;
+        return;
+    }
+    const proj = stageProjection($("cad-zoom-image"), modalPanZoom, measureMeta.viewBox);
+    if (!proj) return;
+
+    const drawPair = (a, b, isActive) => {
+        const [x1, y1] = proj.toPx(a.x, a.y);
+        const [x2, y2] = proj.toPx(b.x, b.y);
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.hypot(dx, dy);
+        const stroke = isActive ? "#38bdf8" : "#fbbf24";
+        const guideColor = isActive ? "rgba(56, 189, 248, 0.45)" : "rgba(251, 191, 36, 0.32)";
+
+        // Orthogonal ΔX / ΔY guide legs
+        if (Math.abs(x2 - x1) > 4 && Math.abs(y2 - y1) > 4) {
+            overlay.append(
+                svgEl("line", { x1, y1, x2, y2: y1, stroke: guideColor, "stroke-width": 1.1, "stroke-dasharray": "4 3" }),
+                svgEl("line", { x1: x2, y1, x2, y2, stroke: guideColor, "stroke-width": 1.1, "stroke-dasharray": "4 3" })
+            );
+        }
+        // Main dimension line + endpoints
+        overlay.append(
+            svgEl("line", { x1, y1, x2, y2, stroke: "#050607", "stroke-width": 3.8, "stroke-linecap": "round", opacity: 0.7 }),
+            svgEl("line", { x1, y1, x2, y2, stroke, "stroke-width": 2, "stroke-linecap": "round" }),
+            svgEl("circle", { cx: x1, cy: y1, r: 4, fill: stroke, stroke: "#050607", "stroke-width": 1.2 }),
+            svgEl("circle", { cx: x2, cy: y2, r: 4, fill: stroke, stroke: "#050607", "stroke-width": 1.2 })
+        );
+        // Midpoint pill label
+        if (dist > 0.001) {
+            const label = fmtShortMeasure(dist);
+            const mx = (x1 + x2) / 2;
+            const my = (y1 + y2) / 2 - 12;
+            const padW = Math.max(46, label.length * 6.8 + 12);
+            overlay.append(
+                svgEl("rect", {
+                    x: mx - padW / 2, y: my - 9, width: padW, height: 18, rx: 3, ry: 3,
+                    fill: "rgba(15, 23, 42, 0.92)", stroke, "stroke-width": 1.1,
+                }),
+                Object.assign(svgEl("text", {
+                    x: mx, y: my, "text-anchor": "middle", "dominant-baseline": "central",
+                    fill: "#f8fafc", "font-family": "Segoe UI, Arial, sans-serif", "font-size": 10.5, "font-weight": 600,
+                }), { textContent: label })
+            );
+        }
+    };
+
+    for (const item of measurements) drawPair(item.a, item.b, false);
+    if (measureStart && measureCursor) {
+        drawPair(measureStart, measureCursor, true);
+    } else if (measureStart) {
+        const [x1, y1] = proj.toPx(measureStart.x, measureStart.y);
+        overlay.append(svgEl("circle", { cx: x1, cy: y1, r: 5, fill: "#38bdf8", stroke: "#050607", "stroke-width": 1.4 }));
+    }
+
+    // Snap indicator on cursor
+    if (measureCursor?.snapped) {
+        const [cx, cy] = proj.toPx(measureCursor.x, measureCursor.y);
+        const isStrong = measureCursor.snapped !== "grid";
+        const col = isStrong ? "#fbbf24" : "#38bdf8";
+        if (isStrong) {
+            overlay.append(svgEl("polygon", {
+                points: `${cx},${cy - 7} ${cx + 7},${cy} ${cx},${cy + 7} ${cx - 7},${cy}`,
+                fill: "rgba(251, 191, 36, 0.22)", stroke: col, "stroke-width": 1.6,
+            }));
+        } else {
+            overlay.append(
+                svgEl("line", { x1: cx - 6, y1: cy, x2: cx + 6, y2: cy, stroke: col, "stroke-width": 1.3 }),
+                svgEl("line", { x1: cx, y1: cy - 6, x2: cx, y2: cy + 6, stroke: col, "stroke-width": 1.3 })
+            );
+        }
+    }
+
+    // Update live top-left readout
+    const activePair = (measureStart && measureCursor)
+        ? { a: measureStart, b: measureCursor }
+        : (measurements.length ? measurements[measurements.length - 1] : null);
+    if (activePair) {
+        const dx = Math.abs(activePair.b.x - activePair.a.x);
+        const dy = Math.abs(activePair.b.y - activePair.a.y);
+        const dist = Math.hypot(dx, dy);
+        const ang = (Math.atan2(-(activePair.b.y - activePair.a.y), activePair.b.x - activePair.a.x) * 180) / Math.PI;
+        readout.replaceChildren(
+            make("strong", `D: ${fmtMeasure(dist)}`),
+            make("small", `ΔX: ${fmtShortMeasure(dx)} · ΔY: ${fmtShortMeasure(dy)} · ${ang.toFixed(1)}°`),
+            make("small", [activePair.a.label || "Point", activePair.b.label || "Point"].join(" → "))
+        );
+        readout.hidden = false;
+    } else if (measureCursor?.label) {
+        readout.replaceChildren(make("small", `Snap: ${measureCursor.label}`));
+        readout.hidden = false;
+    } else {
+        readout.hidden = true;
+    }
+}
+
+const modalPanZoom = attachPanZoom($("cad-zoom-image"), {
+    maxScale: 20,
+    panButtons: [1, 2],
+    onChange: scale => {
+        $("zoom-reset").textContent = `${Math.round(scale * 100)}%`;
+        updateModalGrid();
+        renderMeasureOverlay();
+    },
+    onClick: event => {
+        if (event.button !== 0 || !measureMeta) return;
+        const pt = snapMeasurePoint(event.clientX, event.clientY, event.shiftKey);
+        if (!pt) return;
+        if (!measureStart) {
+            measureStart = pt;
+        } else {
+            if (Math.hypot(pt.x - measureStart.x, pt.y - measureStart.y) > 0.005) {
+                measurements.push({ a: measureStart, b: pt });
+            }
+            measureStart = null;
+        }
+        renderMeasureOverlay();
+    },
+});
+
+$("cad-zoom-image").addEventListener("pointermove", event => {
+    if (!cadZoom.open || !measureMeta || modalPanZoom.isDragging()) return;
+    const pt = snapMeasurePoint(event.clientX, event.clientY, event.shiftKey);
+    measureCursor = pt;
+    if (pt) {
+        $("measure-coords").textContent = `X: ${pt.x.toFixed(3)} mm · Y: ${(-pt.y).toFixed(3)} mm`;
+    }
+    renderMeasureOverlay();
+});
+$("cad-zoom-image").addEventListener("pointerleave", () => {
+    measureCursor = null;
+    renderMeasureOverlay();
+});
+$("cad-zoom-image").addEventListener("contextmenu", event => {
+    event.preventDefault();
+    if (measureStart) {
+        measureStart = null;
+        renderMeasureOverlay();
+    }
+});
+
+function openFootprintMeasure() {
+    const fpImg = $("cad-footprint").querySelector("img");
+    if (!fpImg || !cadFootprintPads || !active) return;
+    measureMeta = cadFootprintPads;
+    measureSnapPoints = buildMeasureSnapPoints(measureMeta);
+    measureStart = null;
+    measureCursor = null;
+    measurements = [];
+    const code = active.part.code;
+    const pitch = measureMeta.metrics?.pitch;
+    const span = measureMeta.metrics?.span;
+    const extra = pitch ? ` · Pitch ${formatGridVal(pitch)} mm` : (span ? ` · Span ${formatGridVal(span)} mm` : "");
+    $("cad-zoom-title").textContent = `${code} · Footprint Measure${extra}`;
+    const preview = $("cad-zoom-image");
+    const clone = fpImg.cloneNode();
+    clone.removeAttribute("style");
+    preview.replaceChildren(clone);
+    cadZoom.showModal();
+    modalPanZoom.reset();
+    updateModalGrid();
+    renderMeasureOverlay();
+}
+
+$("cad-measure-btn").onclick = () => openFootprintMeasure();
+$("measure-snap-toggle").onclick = () => {
+    measureSnapEnabled = !measureSnapEnabled;
+    $("measure-snap-toggle").setAttribute("aria-pressed", String(measureSnapEnabled));
+    $("measure-snap-toggle").textContent = measureSnapEnabled ? "Snap: On" : "Snap: Off";
+    renderMeasureOverlay();
+};
+$("measure-unit-toggle").onclick = () => {
+    measureUnitIndex = (measureUnitIndex + 1) % measureUnitModes.length;
+    const labels = { both: "mm / mil", mm: "mm", mil: "mil" };
+    $("measure-unit-toggle").textContent = labels[measureUnitModes[measureUnitIndex]];
+    renderMeasureOverlay();
+};
+$("measure-clear").onclick = () => {
+    measureStart = null;
+    measurements = [];
+    renderMeasureOverlay();
+};
+$("zoom-in").onclick = () => modalPanZoom.zoomAt(1.35);
+$("zoom-out").onclick = () => modalPanZoom.zoomAt(1 / 1.35);
+$("zoom-reset").onclick = () => modalPanZoom.reset();
+cadZoom.addEventListener("cancel", event => {
+    if (measureStart) {
+        event.preventDefault();
+        measureStart = null;
+        renderMeasureOverlay();
+    }
+});
+cadZoom.addEventListener("keydown", event => {
+    if (event.key === "Delete" || event.key === "Backspace") {
+        event.preventDefault();
+        measureStart = null;
+        measurements = [];
+        renderMeasureOverlay();
+    }
+});
+cadZoom.addEventListener("close", () => {
+    measureMeta = null;
+    measureSnapPoints = [];
+    measureStart = null;
+    measureCursor = null;
+    measurements = [];
+    modalPanZoom.reset();
+    renderMeasureOverlay();
+});
+
 function setDrawing(id, source, label, placeholder = "Drawing unavailable") {
-    const button = $(id);
+    const el = $(id);
+    const panZoom = id === "cad-footprint" ? fpPanZoom : symPanZoom;
     if (!source?.startsWith?.("data:image/svg+xml;base64,")) {
-        button.textContent = placeholder;
-        button.disabled = true;
-        button.onclick = null;
+        el.textContent = placeholder;
+        el.classList.add("is-disabled");
+        panZoom.reset();
         return;
     }
     const image = make("img");
     image.alt = label;
     image.src = source;
-    button.replaceChildren(image);
-    button.disabled = false;
+    el.replaceChildren(image);
+    el.classList.remove("is-disabled");
     image.onerror = () => {
-        if (button.contains(image)) setDrawing(id, null, label);
+        if (el.contains(image)) setDrawing(id, null, label);
     };
-    button.onclick = () => {
-        $("cad-zoom-title").textContent = label;
-        const preview = $("cad-zoom-image");
-        preview.classList.toggle("board-image", id === "cad-footprint");
-        preview.replaceChildren(image.cloneNode());
-        cadZoom.showModal();
-    };
+    panZoom.reset();
 }
 
 function showCad(selected) {
     const { code } = selected.part;
+    cancelModel3dPrefetch();
+    const installed = code in library;
+    const key = model3dKey(code, installed);
+    const cached = model3dCache.get(key);
+    const readyNow = Boolean(cached && viewerModuleReady && (!cached.models?.some(m => m.format === "step") || cached._stepMeshes));
+    if (readyNow) {
+        model3dState = cached?.models?.length ? "ready" : "unavailable";
+    } else {
+        model3dState = "loading";
+    }
     setCadMode(false);
+    cadSymbolPins = [];
+    cadFootprintPads = null;
+    hoveredPinNum = lockedPinNum = null;
+    closePinList();
+    $("cad-pins-btn").hidden = true;
+    renderPinCrossProbe();
     cadPanel.hidden = false;
     cadSplitter.hidden = false;
     updateCadSplitter();
@@ -737,17 +1756,230 @@ function showCad(selected) {
     rpc("photos", { code, kind: "cad" }).then(data => {
         if (active !== selected || cadPanel.hidden) return;
         cadSymbols = Array.isArray(data.symbols) && data.symbols.length ? data.symbols : (data.symbol ? [data.symbol] : []);
+        cadSymbolPins = Array.isArray(data.symbolPins) ? data.symbolPins : [];
+        cadFootprintPads = data.footprintPads || null;
         cadSymbolIndex = 0;
         renderCadSymbol(code);
         setDrawing("cad-footprint", data.footprint, `${code} · Footprint`);
+        populatePinList();
+        renderPinCrossProbe();
+        if (data.designator) selected.setDefaultDesignator?.(data.designator);
+        scheduleModel3dPrefetch(selected);
     }).catch(() => {
         if (active !== selected || cadPanel.hidden) return;
         setDrawing("cad-symbol", null, "", "Symbol unavailable");
         setDrawing("cad-footprint", null, "", "Footprint unavailable");
+        scheduleModel3dPrefetch(selected);
     });
 }
 
-let cadModelLoad, disposeCadModel;
+let cadModelLoad, cadViewer, leaving3d = false;
+let model3dState = "loading"; // "loading" | "ready" | "unavailable" | "error"
+const model3dCache = new Map();
+const model3dInFlight = new Map();
+let viewerModulePromise = null;
+let viewerModuleReady = false;
+let prefetchTimer = 0;
+let stepPreloadAbort = null;
+let stepPreloadKey = null;
+
+function sync3dViewButton() {
+    const btn = $("cad-view-3d");
+    const showModel = !$("cad-model").hidden;
+    btn.setAttribute("aria-pressed", String(showModel));
+    btn.classList.remove("is-unavailable");
+    if (showModel) {
+        btn.disabled = false;
+        btn.textContent = "2D(2)";
+        btn.title = "Switch to 2D footprint (shortcut: 2)";
+        return;
+    }
+    const label = document.createTextNode("3D(3)");
+    if (model3dState === "ready") {
+        const check = make("span", "✓", "cad-3d-ready-check");
+        check.setAttribute("aria-hidden", "true");
+        btn.replaceChildren(label, check);
+        btn.disabled = false;
+        btn.title = "3D model ready — switch to 3D view (shortcut: 3)";
+    } else if (model3dState === "unavailable") {
+        const mark = make("span", "—", "cad-3d-unavail-mark");
+        mark.setAttribute("aria-hidden", "true");
+        btn.replaceChildren(label, mark);
+        btn.disabled = true;
+        btn.classList.add("is-unavailable");
+        btn.title = "No 3D model available for this part";
+    } else if (model3dState === "error") {
+        const mark = make("span", "!", "cad-3d-unavail-mark");
+        mark.setAttribute("aria-hidden", "true");
+        btn.replaceChildren(label, mark);
+        btn.disabled = true;
+        btn.classList.add("is-unavailable");
+        btn.title = "Could not load 3D model";
+    } else {
+        const spinner = make("span", "", "cad-3d-spinner");
+        spinner.setAttribute("aria-hidden", "true");
+        btn.replaceChildren(label, spinner);
+        btn.disabled = true;
+        btn.title = "Loading 3D model in background…";
+    }
+}
+
+function setModel3dState(state, forSelected) {
+    if (forSelected && active !== forSelected) return;
+    model3dState = state;
+    sync3dViewButton();
+}
+
+function model3dKey(code, installed) {
+    return `${code}:${installed ? 1 : 0}`;
+}
+
+function getViewerModule() {
+    if (!viewerModulePromise) {
+        viewerModulePromise = import("./preview3d/viewer.js?v=pcb-27").then(mod => {
+            viewerModuleReady = true;
+            return mod;
+        }).catch(err => {
+            viewerModulePromise = null;
+            throw err;
+        });
+    }
+    return viewerModulePromise;
+}
+
+function cacheModel3d(key, payload) {
+    if (model3dCache.has(key)) model3dCache.delete(key);
+    model3dCache.set(key, payload);
+    if (model3dCache.size > 16) model3dCache.delete(model3dCache.keys().next().value);
+}
+
+function invalidateModel3d(code) {
+    for (const key of [...model3dCache.keys()]) {
+        if (key.startsWith(`${code}:`)) model3dCache.delete(key);
+    }
+}
+
+function ensureModel3d(code, installed) {
+    const key = model3dKey(code, installed);
+    if (model3dCache.has(key)) {
+        const hit = model3dCache.get(key);
+        cacheModel3d(key, hit);
+        return Promise.resolve(hit);
+    }
+    if (model3dInFlight.has(key)) return model3dInFlight.get(key);
+    const pending = rpc("model3d", { code, installed }).then(payload => {
+        cacheModel3d(key, payload);
+        return payload;
+    }).finally(() => {
+        model3dInFlight.delete(key);
+    });
+    model3dInFlight.set(key, pending);
+    return pending;
+}
+
+function cancelModel3dPrefetch() {
+    if (prefetchTimer) {
+        clearTimeout(prefetchTimer);
+        prefetchTimer = 0;
+    }
+    if (stepPreloadAbort) {
+        stepPreloadAbort.abort();
+        stepPreloadAbort = null;
+        stepPreloadKey = null;
+    }
+}
+
+function scheduleModel3dPrefetch(selected) {
+    cancelModel3dPrefetch();
+    const run = async () => {
+        if (active !== selected || cadPanel.hidden || !$("cad-model").hidden) return;
+        const code = selected.part.code;
+        const installed = code in library;
+        const key = model3dKey(code, installed);
+        try {
+            const [viewerMod, payload] = await Promise.all([
+                getViewerModule(),
+                ensureModel3d(code, installed),
+            ]);
+            if (active !== selected || cadPanel.hidden || !$("cad-model").hidden) return;
+            if (!payload?.models?.length) {
+                setModel3dState("unavailable", selected);
+                return;
+            }
+            if (payload.models.some(m => m.format === "step") && !payload._stepMeshes) {
+                const abort = new AbortController();
+                stepPreloadAbort = abort;
+                stepPreloadKey = key;
+                await viewerMod.preloadSteps?.(payload, abort.signal);
+                if (stepPreloadAbort === abort) {
+                    stepPreloadAbort = null;
+                    stepPreloadKey = null;
+                }
+            }
+            setModel3dState("ready", selected);
+        } catch {
+            if (active === selected && !stepPreloadAbort?.signal?.aborted) {
+                setModel3dState("error", selected);
+            }
+        }
+    };
+    const code = selected.part.code;
+    const key = model3dKey(code, code in library);
+    if (model3dCache.has(key) && viewerModuleReady) {
+        run();
+        return;
+    }
+    prefetchTimer = setTimeout(() => {
+        prefetchTimer = 0;
+        run();
+    }, 80);
+}
+const compOpacityLevels = [
+    { value: 1.0, label: "Comp.(C) 100%" },
+    { value: 0.45, label: "Comp.(C) 45%" },
+    { value: 0.0, label: "Comp.(C) 0%" },
+];
+const compOpacityKey = "workbench.compOpacityLevel";
+let compOpacityIndex = (() => {
+    try {
+        const saved = Number(localStorage.getItem(compOpacityKey));
+        return Number.isInteger(saved) && saved >= 0 && saved < compOpacityLevels.length ? saved : 0;
+    } catch {
+        return 0;
+    }
+})();
+const pcbOpacityLevels = [
+    { value: 1.0, label: "PCB(P) 100%" },
+    { value: 0.45, label: "PCB(P) 45%" },
+    { value: 0.0, label: "PCB(P) 0%" },
+];
+const pcbOpacityKey = "workbench.pcbOpacityLevel";
+let pcbOpacityIndex = (() => {
+    try {
+        const saved = Number(localStorage.getItem(pcbOpacityKey));
+        return Number.isInteger(saved) && saved >= 0 && saved < pcbOpacityLevels.length ? saved : 0;
+    } catch {
+        return 0;
+    }
+})();
+
+function sync3dControlButtons() {
+    const in3d = !$("cad-model").hidden && Boolean(cadViewer);
+    const pcbBtn = $("cad-pcb-opacity");
+    if (pcbBtn) {
+        const level = pcbOpacityLevels[pcbOpacityIndex];
+        pcbBtn.textContent = level.label;
+        pcbBtn.setAttribute("aria-pressed", String(pcbOpacityIndex > 0));
+        pcbBtn.hidden = !in3d || !cadViewer?.hasFootprint;
+    }
+    const compBtn = $("cad-comp-toggle");
+    if (compBtn) {
+        const level = compOpacityLevels[compOpacityIndex];
+        compBtn.textContent = level.label;
+        compBtn.setAttribute("aria-pressed", String(compOpacityIndex > 0));
+        compBtn.hidden = !in3d;
+    }
+}
 
 function updateCadSplitter() {
     if (cadSplitter.hidden) return;
@@ -814,51 +2046,109 @@ cadSplitter.addEventListener("keydown", event => {
 new ResizeObserver(updateCadSplitter).observe(cadPanel);
 
 function setCadMode(showModel) {
-    const btn = $("cad-view-3d");
-    btn.textContent = showModel ? "2D" : "3D";
-    btn.setAttribute("aria-pressed", String(showModel));
-    btn.title = showModel ? "Switch to 2D footprint" : "Switch to 3D footprint";
     $("cad-footprint").hidden = showModel;
     $("cad-model").hidden = !showModel;
+    sync3dViewButton();
+    sync2dZoomChrome();
+    sync3dControlButtons();
+    renderPinCrossProbe();
     const code = active?.part.code || "";
     $("cad-code").textContent = code ? code + (showModel && code in library ? " · Workbench PcbLib" : " · EasyEDA") : "";
 }
 
 function stopCadModel() {
+    leaving3d = false;
     cadModelLoad?.abort();
-    disposeCadModel?.();
-    cadModelLoad = disposeCadModel = null;
+    cadViewer?.dispose?.();
+    cadModelLoad = cadViewer = null;
+    sync3dControlButtons();
 }
+
+async function switchTo2D(animate = true) {
+    if ($("cad-model").hidden || leaving3d) return;
+    const viewer = cadViewer;
+    if (animate && viewer?.animateToTop) {
+        leaving3d = true;
+        try {
+            await viewer.animateToTop(260);
+        } finally {
+            leaving3d = false;
+        }
+        if (cadViewer !== viewer) return;
+    }
+    stopCadModel();
+    setCadMode(false);
+}
+
+$("cad-comp-toggle").onclick = () => {
+    compOpacityIndex = (compOpacityIndex + 1) % compOpacityLevels.length;
+    try { localStorage.setItem(compOpacityKey, String(compOpacityIndex)); } catch {}
+    cadViewer?.setComponentOpacity?.(compOpacityLevels[compOpacityIndex].value);
+    sync3dControlButtons();
+};
+
+$("cad-pcb-opacity").onclick = () => {
+    pcbOpacityIndex = (pcbOpacityIndex + 1) % pcbOpacityLevels.length;
+    try { localStorage.setItem(pcbOpacityKey, String(pcbOpacityIndex)); } catch {}
+    cadViewer?.setBoardOpacity?.(pcbOpacityLevels[pcbOpacityIndex].value);
+    sync3dControlButtons();
+};
 
 $("cad-view-3d").onclick = async () => {
     const selected = active;
     if (!selected) return;
     if (!$("cad-model").hidden) {
-        stopCadModel();
-        setCadMode(false);
+        await switchTo2D(true);
         return;
     }
+    if (model3dState !== "ready") return;
+    const code = selected.part.code;
+    const installed = code in library;
+    const key = model3dKey(code, installed);
+    const cached = model3dCache.get(key);
+    if (!cached?.models?.length) return;
     setCadMode(true);
     const load = new AbortController();
     cadModelLoad = load;
     const status = $("cad-model-status");
-    status.textContent = "Loading 3D model…";
+    status.textContent = "";
     try {
-        const code = selected.part.code;
-        const payload = await rpc("model3d", { code, installed: code in library });
+        const viewerMod = await getViewerModule();
         if (load.signal.aborted) return;
-        if (!payload?.models.length) {
-            status.textContent = "No 3D model available.";
-            return;
-        }
-        const { showModel } = await import("./preview3d/viewer.js?v=pcb-2");
-        if (load.signal.aborted) return;
-        const dispose = await showModel($("cad-viewport"), payload, load.signal);
+        const activePin = hoveredPinNum ?? lockedPinNum;
+        const activeLocked = hoveredPinNum === null && lockedPinNum !== null;
+        const viewer = await viewerMod.showModel($("cad-viewport"), cached, load.signal, {
+            boardOpacity: pcbOpacityLevels[pcbOpacityIndex].value,
+            componentOpacity: compOpacityLevels[compOpacityIndex].value,
+            animateFromTop: true,
+            highlightedPin: activePin,
+            highlightedLocked: activeLocked,
+            onPadHover: num => {
+                if (num !== hoveredPinNum) {
+                    hoveredPinNum = num;
+                    renderPinCrossProbe();
+                }
+            },
+            onPadClick: num => {
+                lockedPinNum = num ? (lockedPinNum === num ? null : num) : null;
+                if (lockedPinNum && active && cadSymbols.length > 1) {
+                    const info = lookupPinInfo(lockedPinNum);
+                    if (info && info.partIdx !== cadSymbolIndex) {
+                        cadSymbolIndex = info.partIdx;
+                        renderCadSymbol(active.part.code);
+                        return;
+                    }
+                }
+                renderPinCrossProbe();
+            },
+        });
         if (load.signal.aborted) {
-            dispose();
+            viewer.dispose();
             return;
         }
-        disposeCadModel = dispose;
+        cadViewer = viewer;
+        sync3dControlButtons();
+        renderPinCrossProbe();
         status.textContent = "Drag: rotate · Right-drag: pan · Scroll: zoom";
     } catch (error) {
         if (!load.signal.aborted) status.textContent = error.message || "Could not load the 3D model.";
@@ -885,7 +2175,7 @@ function showPhotos(gallery, part, urls) {
     nav.append(previous, position, next);
     function show() {
         photo.src = anchor.href = urls[index];
-        position.textContent = `Image ${index + 1} / ${urls.length}`;
+        position.textContent = `${index + 1} / ${urls.length}`;
         previous.disabled = index === 0;
         next.disabled = index >= urls.length - 1;
     }
@@ -931,8 +2221,10 @@ async function changePart(part, operation) {
     const busyText = action === "place" ? "Starting placement in Altium…" : action === "remove" ? "Removing from library…" : reimport ? "Re-importing from EasyEDA…" : "Adding to library…";
     setStatus(`${part.code} · ${busyText}`);
     try {
-        const response = await rpc(action, { code: part.code, placeAfterAdd, reimport }, progress => setStatus(progress));
+        const customDesignator = active?.part.code === part.code ? (active.customDesignator || "") : "";
+        const response = await rpc(action, { code: part.code, placeAfterAdd, reimport, designator: customDesignator }, progress => setStatus(progress));
         if (action === "add") {
+            invalidateModel3d(part.code);
             library[part.code] ??= {};
             try {
                 const updated = await rpc("installed");
@@ -944,11 +2236,14 @@ async function changePart(part, operation) {
             if (mark) mark.textContent = "In library";
             if (active?.part.code === part.code) {
                 stopCadModel();
+                model3dState = "loading";
                 setCadMode(false);
+                scheduleModel3dPrefetch(active);
                 active.refreshOverview?.();
                 renderPartActions(detail.querySelector(".part-actions"), part);
             }
         } else if (action === "remove") {
+            invalidateModel3d(part.code);
             delete library[part.code];
             const mark = result.querySelector(`[data-code="${part.code}"] .library-mark`);
             if (mark) mark.textContent = "";
@@ -956,7 +2251,9 @@ async function changePart(part, operation) {
                 await search(page);
             } else if (active?.part.code === part.code) {
                 stopCadModel();
+                model3dState = "loading";
                 setCadMode(false);
+                scheduleModel3dPrefetch(active);
                 active.refreshOverview?.();
                 renderPartActions(detail.querySelector(".part-actions"), part);
             }
@@ -981,7 +2278,7 @@ function renderRecommendations() {
         const count = criteria.selected[key]?.length || 0;
         const button = make("button", count ? `${label} (${format.format(count)}) ▾` : `${label} ▾`);
         button.type = "button";
-        button.classList.toggle("applied", count > 0 || Boolean(criteria.ranges[key]));
+        button.classList.toggle("applied", count > 0);
         button.setAttribute("aria-haspopup", "dialog");
         button.onclick = () => openFilters({ key, label });
         return button;
@@ -997,9 +2294,15 @@ async function loadRecommendations() {
     renderRecommendations();
     if (!family) return;
     try {
-        const suggestions = await rpc("keys", { family, subgroup, recommended: true });
+        const suggestions = await rpc("keys", {
+            family,
+            subgroup,
+            inStockOnly: $("in-stock-only").checked,
+            recommended: true,
+        });
         if (id !== recommendationsId) return;
         recommendations = suggestions.filter(pair => Array.isArray(pair) && pair.length === 2);
+        for (const [key, label] of recommendations) labels[key] = label;
         renderChips();
     } catch {
         // All Filters remains available if recommendations cannot be loaded.
@@ -1029,6 +2332,8 @@ function renderChips() {
 
 async function openFilters(preset = null) {
     const id = ++facetId;
+    clearTimeout(countTimer);
+    ++countId;
     quickFacet = preset?.key || null;
     edit = Object.fromEntries(Object.entries(criteria.selected || {}).map(([key, values]) => [key, [...values]]));
     $("filter-title").textContent = preset?.label || "All Filters";
@@ -1038,6 +2343,7 @@ async function openFilters(preset = null) {
     $("facet-options").replaceChildren();
     $("facet-page").textContent = "Loading…";
     $("facet-prev").disabled = $("facet-next").disabled = true;
+    $("apply-filter").textContent = "Apply";
     $("apply-filter").disabled = false;
     dialog.showModal();
     if (preset) {
@@ -1053,6 +2359,21 @@ async function openFilters(preset = null) {
     } catch (error) {
         if (id === facetId && dialog.open) $("facet-page").textContent = error.message;
     }
+}
+
+function queueFilterCount() {
+    clearTimeout(countTimer);
+    const id = ++countId;
+    $("apply-filter").textContent = "Apply (…)";
+    countTimer = setTimeout(async () => {
+        try {
+            const res = await rpc("count", { ...filters(true), selected: edit });
+            if (id !== countId || !dialog.open) return;
+            $("apply-filter").textContent = `Apply (${format.format(res.total)})`;
+        } catch {
+            if (id === countId && dialog.open) $("apply-filter").textContent = "Apply";
+        }
+    }, 180);
 }
 
 function queueFacet() {
@@ -1084,6 +2405,7 @@ async function loadFacet(target = 0) {
                 else choices.delete(value);
                 if (choices.size) edit[key] = [...choices];
                 else delete edit[key];
+                queueFilterCount();
             };
             label.append(check, make("span", value), make("small", count > 0 ? format.format(count) : ""));
             $("facet-options").append(label);
@@ -1137,6 +2459,7 @@ function changeCategory(focusCode = "") {
 $("sort").onchange = () => search();
 $("in-stock-only").onchange = () => {
     try { localStorage.setItem(inStockKey, String($("in-stock-only").checked)); } catch {}
+    loadRecommendations();
     search(0);
 };
 $("basic-only").onchange = () => { saveCategoryFilters(); search(); };
@@ -1162,8 +2485,11 @@ $("clear-filter").onclick = () => {
     if (quickFacet) delete edit[quickFacet];
     else edit = {};
     loadFacet();
+    queueFilterCount();
 };
 $("apply-filter").onclick = () => {
+    clearTimeout(countTimer);
+    ++countId;
     criteria = { selected: edit };
     saveCategoryFilters();
     dialog.close();
@@ -1187,6 +2513,8 @@ $("open-library-project").onclick = async () => {
 const settingsDialog = $("settings");
 const libraryFolder = $("library-folder");
 const footprintsFolder = $("footprints-folder");
+const resistorStyleSelect = $("resistor-style-select");
+const passiveSpanSelect = $("passive-span-select");
 let savedSettings;
 let settingsLoad = 0;
 let savingSettings = false;
@@ -1205,6 +2533,10 @@ function updateLibraryPath() {
         : folder ? folder.replace(/[\\/]+$/, "") + "\\Current\\LCSC.IntLib" : "";
 }
 
+function syncPassiveSpanState() {
+    passiveSpanSelect.disabled = resistorStyleSelect.value === "lcsc";
+}
+
 $("open-settings").onclick = async () => {
     if (working || settingsDialog.open) return;
     $("settings-fields").disabled = true;
@@ -1220,6 +2552,9 @@ $("open-settings").onclick = async () => {
         libraryFolder.value = savedSettings.publications;
         libraryFolder.readOnly = locked;
         footprintsFolder.value = savedSettings.footprints;
+        resistorStyleSelect.value = savedSettings.resistorStyle || "iec";
+        passiveSpanSelect.value = savedSettings.passiveSpan || "300";
+        syncPassiveSpanState();
         $("browse-library").disabled = locked;
         $("library-location-help").textContent = locked
             ? "The library location is fixed after the first import."
@@ -1233,6 +2568,7 @@ $("open-settings").onclick = async () => {
     }
 };
 libraryFolder.addEventListener("input", updateLibraryPath);
+resistorStyleSelect.addEventListener("change", syncPassiveSpanState);
 $("theme-select").addEventListener("change", event => applyTheme(event.target.value));
 $("open-library-folder").onclick = async () => {
     try {
@@ -1259,6 +2595,9 @@ for (const [button, field] of [["browse-library", libraryFolder], ["browse-footp
 $("reset-settings").onclick = () => {
     if (!savedSettings.libraryLocationLocked) libraryFolder.value = savedSettings.defaultPublications;
     footprintsFolder.value = savedSettings.defaultFootprints;
+    resistorStyleSelect.value = savedSettings.defaultResistorStyle || "iec";
+    passiveSpanSelect.value = savedSettings.defaultPassiveSpan || "300";
+    syncPassiveSpanState();
     updateLibraryPath();
     settingsStatus("");
 };
@@ -1274,8 +2613,15 @@ $("settings-form").onsubmit = async event => {
     $("save-settings").disabled = $("reset-settings").disabled = $("cancel-settings").disabled = true;
     settingsStatus("Saving settings…");
     try {
-        await rpc("settings", { save: true, publications: libraryFolder.value.trim(), footprints: footprintsFolder.value.trim() });
+        await rpc("settings", {
+            save: true,
+            publications: libraryFolder.value.trim(),
+            footprints: footprintsFolder.value.trim(),
+            resistorStyle: resistorStyleSelect.value,
+            passiveSpan: passiveSpanSelect.value,
+        });
         settingsDialog.close();
+        if (active && !cadPanel.hidden) showCad(active);
         setStatus("Settings saved.");
     } catch (error) {
         settingsStatus(error.message, true);
@@ -1303,6 +2649,29 @@ document.addEventListener("keydown", event => {
     if (event.ctrlKey && event.key.toLowerCase() === "f" && !dialog.open && !settingsDialog.open) {
         event.preventDefault();
         $("query").focus();
+        return;
+    }
+    if (event.ctrlKey || event.altKey || event.metaKey || dialog.open || settingsDialog.open || cadZoom.open) return;
+    const tag = event.target?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target?.isContentEditable) return;
+    if (!active || cadPanel.hidden) return;
+    const k = event.key.toLowerCase();
+    const in3d = !$("cad-model").hidden;
+    if (k === "2" && in3d) {
+        event.preventDefault();
+        switchTo2D(true);
+    } else if (k === "3" && !in3d && model3dState === "ready") {
+        event.preventDefault();
+        $("cad-view-3d").click();
+    } else if (k === "m" && !in3d && !$("cad-measure-btn").hidden) {
+        event.preventDefault();
+        openFootprintMeasure();
+    } else if (k === "c" && in3d && !$("cad-comp-toggle").hidden) {
+        event.preventDefault();
+        $("cad-comp-toggle").click();
+    } else if (k === "p" && in3d && !$("cad-pcb-opacity").hidden) {
+        event.preventDefault();
+        $("cad-pcb-opacity").click();
     }
 });
 boot().catch(error => setStatus(error.message, true));

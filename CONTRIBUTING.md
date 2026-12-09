@@ -35,9 +35,9 @@ Altium DelphiScript Host Bridge (integration/altium-bridge/WorkbenchHost.pas)
 
 ### Prerequisites
 - Windows with Altium Designer 26.x (tested on 26.2 and 26.8 Agile)
-- Python 3.13+ (with SQLite FTS5 trigram and `concat_ws`)
+- Python 3.13+
 - Node.js 20+ (with npm)
-- .NET 8 SDK (only needed when editing `panel/*.cs` or building the release ZIP)
+- .NET 8 SDK (only needed when editing `panel/*.cs`, `installer/*.cs`, or building the release `Setup.exe` / ZIP)
 - [ref42/npnp](https://github.com/ref42/npnp/releases) CLI (tested with 1.2.0 and 3.1.0)
 
 Install the library worker dependencies once in your clone to run Node tests locally:
@@ -66,7 +66,7 @@ After installing once via `Install.cmd` or `Install.ps1`, you do **not** need to
 powershell -ExecutionPolicy Bypass -File .\Dev-Deploy.ps1
 ```
 
-`Dev-Deploy.ps1` copies your local `backend/`, `integration/`, and `panel/ui/` edits straight into the installed Altium workspace and stops any running `panel_backend.py` so the next click in the panel loads your changes immediately (no Altium restart needed).
+`Dev-Deploy.ps1` copies your local `backend/`, `integration/`, and `panel/ui/` edits straight into the installed Altium workspace, bundles `panel/preview3d/viewer.mjs` into `viewer.js` via `esbuild`, and stops any running `panel_backend.py` so the next click in the panel loads your changes immediately (no Altium restart needed).
 
 If you modified C# files (`panel/*.cs`), close Altium and run:
 
@@ -80,7 +80,7 @@ powershell -ExecutionPolicy Bypass -File .\Dev-Deploy.ps1 -RebuildPanel
 powershell -ExecutionPolicy Bypass -File .\Build-Package.ps1 -OutputDirectory .\artifacts
 ```
 
-This compiles `LCSCWorkbenchPanel.dll`, bundles the Three.js + OCCT 3D preview (`viewer.js`), builds `sample-catalog.sqlite`, packages `LCSC-Workbench-v*.zip`, and generates its `.sha256` checksum.
+This compiles `LCSCWorkbenchPanel.dll`, bundles the Three.js + OCCT 3D preview (`viewer.js`), packages `LCSC-Workbench-v*.zip`, embeds it into the single-file graphical `LCSC-Workbench-v*-Setup.exe`, and generates `.sha256` checksums for both artifacts.
 
 ## Guidelines for Pull Requests
 

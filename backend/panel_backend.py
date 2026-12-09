@@ -133,15 +133,22 @@ def handle(command, data, progress):
     if command == "installed":
         return altium.installed()
     if command == "keys":
+        family = str(data.get("family", ""))[:250]
+        subgroup = str(data.get("subgroup", ""))[:250]
+        in_stock_only = data.get("inStockOnly", True) is not False
+        discovered = jlcpcb_live.discover_attributes(family, subgroup, in_stock_only=in_stock_only)
         if data.get("recommended") is True:
-            return []
-        return catalog.FIELDS
+            return discovered["recommended"]
+        return discovered["keys"]
     if command == "facet":
         query = filters(data)
         page = max(0, min(int(data.get("page", 0)), 100_000))
         key, term = str(data.get("key", ""))[:250], str(data.get("term", ""))[:250]
         options, more = jlcpcb_live.facet_options(key, term, page, **query)
         return {"options": options, "more": more}
+    if command == "count":
+        query = filters(data)
+        return {"total": jlcpcb_live.count_matches(**query)}
     if command == "search":
         query = filters(data)
         page = max(0, min(int(data.get("page", 0)), 100_000))
@@ -195,7 +202,9 @@ def handle(command, data, progress):
         raise ValueError("Invalid LCSC code.")
     if command == "model3d":
         if data.get("installed") is True:
-            return altium.preview_model(code)
+            local_model = altium.preview_model(code)
+            if local_model and local_model.get("models"):
+                return local_model
         return cad_preview.easyeda_model(code)
     if command == "live":
         return catalog.live(code)
@@ -203,7 +212,41 @@ def handle(command, data, progress):
         kind = data.get("kind")
         filename = str(data.get("image", ""))[:500]
         if kind == "cad":
-            return cad_preview.drawings(code)
+            result = dict(cad_preview.drawings(code))
+            part = jlcpcb_live.cached_part(code)
+            designator = ""
+            if part and len(result.get("symbols") or ()) <= 1:
+                cat = altium.passive_category(part)
+                if cat:
+                    cfg = altium.settings()
+                    if cfg["resistorStyle"] != "lcsc":
+                        val = altium.passive_display_value(part, cat)
+                        std_svg = cad_preview.standard_passive_symbol_svg(
+                            part, cat,
+                            resistor_style=cfg["resistorStyle"],
+                            passive_span=cfg["passiveSpan"],
+                            value=val,
+                        )
+                        if std_svg:
+                            result["symbol"] = std_svg
+                            result["symbols"] = [std_svg]
+                            result["standardSymbol"] = True
+                            result["symbolPins"] = cad_preview.standard_passive_symbol_pins(
+                                part, cat, passive_span=cfg["passiveSpan"],
+                            )
+                            designator = {"Resistors": "R?", "Capacitors": "C?", "Inductors": "L?", "FerriteBeads": "FB?"}.get(cat, "")
+            if "symbolPins" not in result:
+                result["symbolPins"] = cad_preview.symbol_pins(code)
+            if not designator:
+                designator = cad_preview.easyeda_designator(code)
+            if designator:
+                result["designator"] = designator
+            altium_fp, fp_pads = cad_preview.detailed_footprint_data(code)
+            if altium_fp:
+                result["footprint"] = altium_fp
+            if fp_pads:
+                result["footprintPads"] = fp_pads
+            return result
         if kind == "metadata":
             return selected_media(code, filename)
         if kind == "openDatasheet":
@@ -228,6 +271,7 @@ def handle(command, data, progress):
                 part, progress,
                 reimport=data.get("reimport") is True,
                 place_after=data.get("placeAfterAdd") is True,
+                designator=data.get("designator"),
             )
     raise ValueError("Unknown panel action.")
 

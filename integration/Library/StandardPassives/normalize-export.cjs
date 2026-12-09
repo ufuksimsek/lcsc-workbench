@@ -152,23 +152,38 @@ const baseRef = oldRef.replace(new RegExp(`_{1,2}${code}$`, 'i'), '')
 const targetRef = baseRef.slice(0, 255 - suffix.length).trimEnd() + suffix;
 const utf8Ref = lookup(compFields, '%UTF8%LIBREFERENCE');
 const needsRefFix = targetRef !== oldRef || (utf8Ref !== undefined && utf8Ref !== targetRef);
+const customDesignator = (process.env.LCSC_CUSTOM_DESIGNATOR || '').trim();
+if (customDesignator && !/^[A-Za-z][A-Za-z0-9_]{0,14}\??$/.test(customDesignator)) {
+  throw new Error('Invalid custom designator.');
+}
+const designatorIndex = customDesignator
+  ? dataRecords.findIndex((rec, idx) => idx > 0 && rec[3] === 0 && lookup(parameters(rec), 'RECORD') === '34')
+  : -1;
+const needsDesignatorFix = designatorIndex > 0 &&
+  lookup(parameters(dataRecords[designatorIndex]), 'TEXT') !== customDesignator;
 const needsFontFix = lookup(headerFields, 'FONTIDCOUNT') === '1' && lookup(headerFields, 'SIZE1') === '4';
 
-if (needsRefFix || needsFontFix) {
+if (needsRefFix || needsFontFix || needsDesignatorFix) {
   if (needsRefFix) {
     let nextCompFields = setField(compFields, 'LIBREFERENCE', targetRef);
     if (lookup(nextCompFields, 'DESIGNITEMID') !== undefined) {
       nextCompFields = setField(nextCompFields, 'DESIGNITEMID', targetRef);
     }
     dataRecords[0] = textFrame('|' + nextCompFields.join('|'));
-    const nextData = Buffer.concat(dataRecords);
-    dataEntry.content = nextData;
-    dataEntry.size = nextData.length;
 
     headerFields = setField(headerFields, 'LIBREF0', targetRef);
     if (targetRef !== sectionKey || CFB.find(library, '/SectionKeys')) {
       setStream(library, 'SectionKeys', textFrame(`|KeyCount=1|LibRef0=${targetRef}|SectionKey0=${sectionKey}`));
     }
+  }
+  if (needsDesignatorFix) {
+    const nextDesig = setField(parameters(dataRecords[designatorIndex]), 'Text', customDesignator);
+    dataRecords[designatorIndex] = textFrame('|' + nextDesig.join('|'));
+  }
+  if (needsRefFix || needsDesignatorFix) {
+    const nextData = Buffer.concat(dataRecords);
+    dataEntry.content = nextData;
+    dataEntry.size = nextData.length;
   }
   if (needsFontFix) {
     headerFields = setField(headerFields, 'SIZE1', '10');

@@ -36,3 +36,11 @@ jobs:
         run: |
           npm ci --prefix panel/preview3d --no-audit --no-fund
           npm exec --prefix panel/preview3d -- esbuild panel/preview3d/viewer.mjs --bundle --minify --format=esm --outfile=artifacts/viewer.js
+
+      - name: Set up .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Verify GUI installer builds
+        run: dotnet build installer/WorkbenchSetup.csproj -c Release -nologo

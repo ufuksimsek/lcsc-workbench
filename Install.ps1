@@ -149,6 +149,7 @@ function Find-Npnp {
     if ($NpnpPath) { return (Resolve-File $NpnpPath) }
     foreach ($path in @(
         (Join-Path $toolsRoot 'npnp.exe'),
+        (Join-Path $toolsRoot 'npnp\npnp.exe'),
         'C:\Tools\npnp.exe',
         (Join-Path $PSScriptRoot 'npnp.exe')
     )) {
@@ -447,6 +448,9 @@ if ($Uninstall) {
     return
 }
 
+if (!(Test-Path -LiteralPath (Join-Path $payload 'LCSCWorkbenchPanel.dll') -PathType Leaf)) {
+    throw "Compiled extension files are missing from '$payload'. If you downloaded GitHub's 'Source code (zip)', download the compiled LCSC-Workbench-v*-Setup.exe (or LCSC-Workbench-v*.zip) from GitHub Releases instead."
+}
 foreach ($file in 'LCSCWorkbenchPanel.dll','LCSCWorkbenchPanel.ins','ui\index.html','ui\panel.js','ui\panel.css') {
     Resolve-File (Join-Path $payload $file) | Out-Null
 }

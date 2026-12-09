@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <AssemblyName>LCSCWorkbenchSetup</AssemblyName>
+    <RootNamespace>LCSCWorkbenchSetup</RootNamespace>
+    <Product>LCSC Workbench for Altium Designer</Product>
+    <Company>LCSC Workbench</Company>
+    <SetupVersion Condition="'$(SetupVersion)' == ''">0.1.18-beta</SetupVersion>
+    <InformationalVersion>$(SetupVersion)</InformationalVersion>
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>false</SelfContained>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(PayloadZipPath)' != '' and Exists('$(PayloadZipPath)')">
+    <EmbeddedResource Include="$(PayloadZipPath)" LogicalName="LCSCWorkbench.payload.zip" />
+  </ItemGroup>
+</Project>

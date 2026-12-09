@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src data: https://assets.lcsc.com https://assets.szlcsc.com https://wmsc.lcsc.com; connect-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; object-src 'none'; base-uri 'none'">
   <title>LCSC Workbench</title>
-  <link rel="stylesheet" href="panel.css?v=pcb-3">
-  <script src="panel.js?v=pcb-3" defer></script>
+  <link rel="stylesheet" href="panel.css?v=pcb-27">
+  <script src="panel.js?v=pcb-27" defer></script>
 </head>
 <body>
   <header class="mast">
@@ -47,6 +47,9 @@
     <section id="results" class="results">
       <div class="results-top"><strong id="count">Parts</strong><span id="snapshot">Live JLCPCB</span><span id="busy" role="status"></span></div>
       <div id="parts" class="parts" aria-label="Parts"></div>
+      <div class="results-footer">
+        <div class="pages"><button id="previous" class="icon" aria-label="Previous page">‹</button><span id="page">—</span><button id="next" class="icon" aria-label="Next page">›</button></div>
+      </div>
     </section>
     <div id="detail-splitter" role="separator" aria-orientation="vertical" aria-label="Part details width"
          aria-controls="detail" tabindex="0" title="Drag to resize. Double-click to reset." hidden></div>
@@ -71,24 +74,44 @@
             <button id="cad-symbol-next" class="icon" type="button" aria-label="Next symbol part">›</button>
           </span>
         </figcaption>
-        <button id="cad-symbol" class="cad-image" type="button" aria-label="Enlarge symbol" disabled></button>
+        <div class="cad-symbol-stage">
+          <div id="cad-symbol" class="cad-image zoomable-stage is-disabled" tabindex="0" aria-label="Symbol preview. Hover or click pins to cross-probe with footprint, scroll to zoom, drag to pan, double-click to reset."></div>
+          <div id="cad-symbol-grid" class="cad-grid-layer cad-grid-light" aria-hidden="true" hidden></div>
+          <svg id="cad-symbol-overlay" class="cad-pin-overlay" aria-hidden="true"></svg>
+          <span id="cad-symbol-pin-tip" class="cad-pin-tip" hidden></span>
+          <span id="cad-sym-hint" class="cad-2d-hint" hidden>Scroll: zoom · Drag: pan</span>
+          <span id="cad-sym-metrics" class="cad-2d-metrics" hidden></span>
+          <div class="cad-sym-controls">
+            <button id="cad-pins-btn" class="cad-3d-btn" type="button" aria-pressed="false" title="Toggle interactive pinout list" hidden>Pins</button>
+          </div>
+          <div id="cad-pin-list" class="cad-pin-list" hidden></div>
+        </div>
       </figure>
       <figure>
         <figcaption>Footprint</figcaption>
         <div class="cad-footprint-stage">
-          <button id="cad-footprint" class="cad-image board-image" type="button" aria-label="Enlarge footprint" disabled></button>
+          <div id="cad-footprint" class="cad-image board-image zoomable-stage is-disabled" tabindex="0" aria-label="Footprint preview. Hover or click pads to cross-probe with symbol, scroll to zoom, drag to pan, double-click to reset."></div>
+          <div id="cad-footprint-grid" class="cad-grid-layer cad-grid-dark" aria-hidden="true" hidden></div>
+          <svg id="cad-footprint-overlay" class="cad-pin-overlay" aria-hidden="true"></svg>
+          <span id="cad-footprint-pin-tip" class="cad-pin-tip" hidden></span>
+          <span id="cad-fp-hint" class="cad-2d-hint cad-2d-hint-dark" hidden>Scroll: zoom · Drag: pan</span>
+          <span id="cad-fp-metrics" class="cad-2d-metrics cad-2d-hint-dark" hidden></span>
           <div id="cad-model" hidden>
             <div id="cad-viewport"></div>
             <p id="cad-model-status" role="status"></p>
           </div>
-          <button id="cad-view-3d" class="cad-3d-btn" type="button" aria-pressed="false" title="Toggle 3D view">3D</button>
+          <div class="cad-3d-controls">
+            <button id="cad-measure-btn" class="cad-3d-btn" type="button" title="Open large footprint view & measure tool (shortcut: M)" hidden>Measure(M)</button>
+            <button id="cad-comp-toggle" class="cad-3d-btn" type="button" title="Cycle 3D component transparency (shortcut: C)" hidden>Comp.(C) 100%</button>
+            <button id="cad-pcb-opacity" class="cad-3d-btn" type="button" title="Cycle PCB transparency (shortcut: P)" hidden>PCB(P) 100%</button>
+            <button id="cad-view-3d" class="cad-3d-btn" type="button" aria-pressed="false" title="Switch to 3D footprint (shortcut: 3)">3D(3)</button>
+          </div>
         </div>
       </figure>
     </div>
   </section>
   <footer>
     <span id="status" role="status">Live JLCPCB stock</span>
-    <div class="pages"><button id="previous" class="icon" aria-label="Previous page">‹</button><span id="page">—</span><button id="next" class="icon" aria-label="Next page">›</button></div>
   </footer>
   <div id="part-menu" role="menu" aria-label="Part actions" hidden></div>
   <dialog id="filter" aria-labelledby="filter-title">
@@ -122,6 +145,17 @@
           <button id="browse-footprints" type="button" aria-label="Browse standard footprints folder">Browse</button>
         </div>
         <p class="settings-hint">Workbench includes default footprints for supported chip resistors and MLCCs.</p>
+        <label for="resistor-style-select">Passive schematic symbols</label>
+        <select id="resistor-style-select" aria-label="Passive schematic symbols">
+          <option value="iec">Standard — IEC (Rectangle)</option>
+          <option value="ieee">Standard — IEEE (Zigzag)</option>
+          <option value="lcsc">Original from LCSC / EasyEDA</option>
+        </select>
+        <label for="passive-span-select">Standard passive symbol size</label>
+        <select id="passive-span-select" aria-label="Passive symbol size">
+          <option value="300">Compact (300 mil)</option>
+          <option value="400">Standard (400 mil)</option>
+        </select>
         <label for="theme-select">Panel theme</label>
         <select id="theme-select" aria-label="Panel theme">
           <option value="dark">Dark</option>
@@ -138,9 +172,49 @@
   </dialog>
   <dialog id="cad-zoom" aria-labelledby="cad-zoom-title">
     <section class="zoom-content">
-      <header class="cad-heading"><strong id="cad-zoom-title"></strong><button id="close-zoom" class="icon" aria-label="Close">×</button></header>
-      <div id="cad-zoom-image" class="cad-image"></div>
+      <header class="cad-heading">
+        <strong id="cad-zoom-title"></strong>
+        <div class="zoom-toolbar">
+          <button id="measure-snap-toggle" type="button" aria-pressed="true" title="Toggle magnetic snap to pad centers, edges &amp; corners (hold Shift to bypass)">Snap: On</button>
+          <button id="measure-unit-toggle" type="button" title="Switch measurement units">mm / mil</button>
+          <button id="measure-clear" type="button" title="Clear all measurements (Delete)">Clear</button>
+          <button id="zoom-out" class="icon" type="button" aria-label="Zoom out" title="Zoom out">−</button>
+          <button id="zoom-reset" type="button" title="Reset zoom (double-click)">100%</button>
+          <button id="zoom-in" class="icon" type="button" aria-label="Zoom in" title="Zoom in">+</button>
+          <button id="close-zoom" class="icon" aria-label="Close">×</button>
+        </div>
+      </header>
+      <div class="measure-stage-wrap">
+        <div id="cad-zoom-image" class="cad-image board-image zoomable-stage measure-stage"></div>
+        <div id="cad-zoom-grid" class="cad-grid-layer cad-grid-dark" aria-hidden="true"></div>
+        <svg id="cad-zoom-overlay" class="cad-pin-overlay" aria-hidden="true"></svg>
+        <div id="measure-readout" class="measure-readout" hidden></div>
+      </div>
+      <footer class="measure-footer">
+        <span id="measure-help">Left-click: measure points · Right-drag: pan · Scroll: zoom · Esc: cancel</span>
+        <span id="measure-coords">X: 0.000 mm · Y: 0.000 mm</span>
+      </footer>
     </section>
   </dialog>
+  <datalist id="designator-presets">
+    <option value="U?"></option>
+    <option value="IC?"></option>
+    <option value="R?"></option>
+    <option value="C?"></option>
+    <option value="L?"></option>
+    <option value="FB?"></option>
+    <option value="D?"></option>
+    <option value="LED?"></option>
+    <option value="Q?"></option>
+    <option value="J?"></option>
+    <option value="CN?"></option>
+    <option value="CON?"></option>
+    <option value="SW?"></option>
+    <option value="Y?"></option>
+    <option value="F?"></option>
+    <option value="TP?"></option>
+    <option value="K?"></option>
+    <option value="T?"></option>
+  </datalist>
 </body>
 </html>

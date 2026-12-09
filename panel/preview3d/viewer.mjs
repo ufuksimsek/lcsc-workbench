@@ -1,8 +1,8 @@
 import {
     ACESFilmicToneMapping, AmbientLight, Box3, BufferGeometry, BufferAttribute, Color, CylinderGeometry,
     DirectionalLight, DoubleSide, Euler, ExtrudeGeometry, Group, HemisphereLight, MathUtils, Mesh,
-    MeshStandardMaterial, Path, PerspectiveCamera, PMREMGenerator, Scene, Shape, SRGBColorSpace,
-    Vector3, WebGLRenderer
+    MeshBasicMaterial, MeshStandardMaterial, Path, PerspectiveCamera, PMREMGenerator, Raycaster, Scene,
+    Shape, SRGBColorSpace, Vector2, Vector3, WebGLRenderer
 } from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { OBJLoader } from "three/addons/loaders/OBJLoader.js";
@@ -217,6 +217,20 @@ function stadiumPath(w, h, cx = 0, cy = 0, rotRad = 0) {
     return path;
 }
 
+function pinTokens(value) {
+    return String(value || "").toUpperCase().split(/[,/\s]+/).filter(Boolean);
+}
+
+function pinsMatch(a, b) {
+    const sa = String(a || "").trim().toUpperCase();
+    const sb = String(b || "").trim().toUpperCase();
+    if (!sa || !sb) return false;
+    if (sa === sb) return true;
+    const ta = pinTokens(sa);
+    const tb = pinTokens(sb);
+    return ta.some(x => tb.includes(x));
+}
+
 function makePadShape(pad) {
     const w = Math.max(0.05, Number(pad.w) || 0);
     const h = Math.max(0.05, Number(pad.h) || 0);
@@ -399,15 +413,70 @@ function buildFootprintGroup(footprint, cadBounds) {
     const fr4EdgeMat = new MeshStandardMaterial({ color: 0x62744a, roughness: 0.72, metalness: 0.05 });
     const boardMesh = new Mesh(boardGeo, [soldermaskMat, fr4EdgeMat]);
     boardMesh.position.set(boardCx, boardCy, BOARD_BOTTOM_Z);
+    boardMesh.renderOrder = 0;
     group.add(boardMesh);
+
+    const setBoardOpacity = (value) => {
+        const alpha = Math.max(0, Math.min(1, Number(value)));
+        if (alpha <= 0.01) {
+            boardMesh.visible = false;
+            silkMat.color.setHex(0x475569);
+            fabMat.color.setHex(0x64748b);
+            return;
+        }
+        boardMesh.visible = true;
+        silkMat.color.setHex(0xf2f4f7);
+        fabMat.color.setHex(0xaab7c4);
+        const isTranslucent = alpha < 0.99;
+        for (const mat of [soldermaskMat, fr4EdgeMat]) {
+            mat.transparent = isTranslucent;
+            mat.opacity = isTranslucent ? alpha : 1;
+            mat.depthWrite = !isTranslucent;
+            mat.needsUpdate = true;
+        }
+    };
 
     // Copper pads (ENIG gold finish) & plated barrels
     const padMat = new MeshStandardMaterial({ color: 0xd9b35c, roughness: 0.28, metalness: 0.82 });
     const barrelMat = new MeshStandardMaterial({ color: 0xc99f47, roughness: 0.34, metalness: 0.8, side: DoubleSide });
+    const hoverPadMat = new MeshBasicMaterial({ color: 0x00f0ff, toneMapped: false });
+    const lockPadMat = new MeshBasicMaterial({ color: 0xffa600, toneMapped: false });
+    const hoverBarrelMat = new MeshBasicMaterial({ color: 0x00f0ff, toneMapped: false, side: DoubleSide });
+    const lockBarrelMat = new MeshBasicMaterial({ color: 0xffa600, toneMapped: false, side: DoubleSide });
+    const padRecords = [];
+    const padMeshes = [];
+    const highlightGroup = new Group();
+    highlightGroup.renderOrder = 6;
+    group.add(highlightGroup);
+
+    const makeRingBorderGeo = (pad, padShape, border, depth) => {
+        const w = Math.max(0.05, Number(pad.w) || 0);
+        const h = Math.max(0.05, Number(pad.h) || 0);
+        const outer = makePadShape({
+            ...pad,
+            w: w + border * 2,
+            h: h + border * 2,
+            radius: pad.radius ? Number(pad.radius) + border : undefined,
+            points: Array.isArray(pad.points) ? pad.points.map(([px, py]) => [
+                pad.x + (px - pad.x) * (1 + border / Math.max(0.25, w / 2)),
+                pad.y + (py - pad.y) * (1 + border / Math.max(0.25, h / 2)),
+            ]) : undefined,
+        });
+        const innerPts = padShape.getPoints(16);
+        if (innerPts.length >= 3) {
+            const holePath = new Path();
+            innerPts.forEach((pt, idx) => (idx === 0 ? holePath.moveTo(pt.x, pt.y) : holePath.lineTo(pt.x, pt.y)));
+            holePath.closePath();
+            outer.holes.push(holePath);
+        }
+        return new ExtrudeGeometry(outer, { depth, bevelEnabled: false, curveSegments: 16 });
+    };
 
     for (const pad of pads) {
+        const padNum = String(pad.num || "").trim();
         const hole = Number(pad.hole) || 0;
         const slot = Number(pad.slot) || 0;
+        const baseShape = makePadShape(pad);
         const shape = makePadShape(pad);
         const rotRad = MathUtils.degToRad(pad.rot || 0);
         if (hole > 0.08) {
@@ -419,11 +488,17 @@ function buildFootprintGroup(footprint, cadBounds) {
             }
         }
         const padGeo = new ExtrudeGeometry(shape, { depth: PAD_THICKNESS, bevelEnabled: false, curveSegments: 16 });
+        const meshes = [];
+        const barrels = [];
         const placeRing = (zBase) => {
             const mesh = new Mesh(padGeo, padMat);
             mesh.position.set(pad.x, pad.y, zBase);
             mesh.rotation.z = rotRad;
+            mesh.renderOrder = 2;
+            mesh.userData.padNum = padNum;
             group.add(mesh);
+            meshes.push(mesh);
+            if (padNum) padMeshes.push(mesh);
         };
         if (pad.layer === "top" || pad.layer === "multi") placeRing(-0.005);
         if (pad.layer === "bottom" || pad.layer === "multi") placeRing(BOARD_BOTTOM_Z - PAD_THICKNESS + 0.005);
@@ -433,35 +508,122 @@ function buildFootprintGroup(footprint, cadBounds) {
             barrelGeo.rotateX(Math.PI / 2);
             const barrel = new Mesh(barrelGeo, barrelMat);
             barrel.position.set(pad.x, pad.y, (BOARD_TOP_Z + BOARD_BOTTOM_Z) / 2);
+            barrel.renderOrder = 2;
+            barrel.userData.padNum = padNum;
             group.add(barrel);
+            barrels.push(barrel);
+            if (padNum) padMeshes.push(barrel);
         }
+        padRecords.push({ pad, padNum, baseShape, padGeo, rotRad, meshes, barrels });
     }
 
-    // Silkscreen layers
-    const silkMat = new MeshStandardMaterial({ color: 0xf0f2f5, roughness: 0.55, metalness: 0.04 });
+    const clearHighlightMeshes = () => {
+        while (highlightGroup.children.length) {
+            const child = highlightGroup.children.pop();
+            child.geometry?.dispose?.();
+            child.material?.dispose?.();
+        }
+    };
+
+    const setHighlightedPin = (pinNum, locked = false) => {
+        clearHighlightMeshes();
+        const activePadMat = locked ? lockPadMat : hoverPadMat;
+        const activeBarrelMat = locked ? lockBarrelMat : hoverBarrelMat;
+        const coreColor = locked ? 0xff9f00 : 0x00e5ff;
+        const ringColor = locked ? 0xffe600 : 0x00ffff;
+        let matched = false;
+        for (const rec of padRecords) {
+            const hit = Boolean(pinNum && rec.padNum && pinsMatch(rec.padNum, pinNum));
+            for (const m of rec.meshes) m.material = hit ? activePadMat : padMat;
+            for (const b of rec.barrels) b.material = hit ? activeBarrelMat : barrelMat;
+            if (hit) {
+                matched = true;
+                const minDim = Math.max(0.25, Math.min(rec.pad.w || 0.5, rec.pad.h || 0.5));
+                const border = Math.max(0.16, Math.min(0.42, minDim * 0.34));
+                const depth = Math.max(0.16, Math.min(0.34, minDim * 0.28));
+                const zBase = rec.pad.layer === "bottom"
+                    ? (BOARD_BOTTOM_Z - depth)
+                    : -0.02;
+
+                // Thick 3D neon border frame (visible from every angle and through opaque component bodies)
+                const frameGeo = makeRingBorderGeo(rec.pad, rec.baseShape, border, depth);
+                const frameMat = new MeshBasicMaterial({
+                    color: ringColor,
+                    toneMapped: false,
+                    depthTest: false,
+                    depthWrite: false,
+                    transparent: true,
+                    opacity: 0.94,
+                });
+                const frameMesh = new Mesh(frameGeo, frameMat);
+                frameMesh.position.set(rec.pad.x, rec.pad.y, zBase);
+                frameMesh.rotation.z = rec.rotRad;
+                frameMesh.renderOrder = 8;
+
+                // Vivid X-ray pad fill cap so hidden pads under IC packages glow unmistakably
+                const xrayCapGeo = new ExtrudeGeometry(rec.baseShape, { depth: depth * 0.7, bevelEnabled: false, curveSegments: 16 });
+                const xrayCapMat = new MeshBasicMaterial({
+                    color: coreColor,
+                    toneMapped: false,
+                    depthTest: false,
+                    depthWrite: false,
+                    transparent: true,
+                    opacity: 0.52,
+                });
+                const xrayCap = new Mesh(xrayCapGeo, xrayCapMat);
+                xrayCap.position.set(rec.pad.x, rec.pad.y, zBase);
+                xrayCap.rotation.z = rec.rotRad;
+                xrayCap.renderOrder = 7;
+
+                highlightGroup.add(xrayCap, frameMesh);
+            }
+        }
+        return matched;
+    };
+
+    const disposeExtraMaterials = () => {
+        clearHighlightMeshes();
+        hoverPadMat.dispose();
+        lockPadMat.dispose();
+        hoverBarrelMat.dispose();
+        lockBarrelMat.dispose();
+    };
+
+    // Silkscreen layers (renderOrder 3 so translucent PCB never tints silkscreen)
+    const silkMat = new MeshStandardMaterial({ color: 0xf2f4f7, roughness: 0.55, metalness: 0.04 });
     const fabMat = new MeshStandardMaterial({ color: 0xaab7c4, roughness: 0.65, metalness: 0.04 });
 
     const topSilkTracks = tracks.filter(t => t.layer === "topSilk");
     const topSilkArcs = arcs.filter(a => a.layer === "topSilk");
     const topSilkMesh = buildSilkscreenMesh(topSilkTracks, topSilkArcs, SILK_TOP_Z, silkMat);
-    if (topSilkMesh) group.add(topSilkMesh);
+    if (topSilkMesh) { topSilkMesh.renderOrder = 3; group.add(topSilkMesh); }
 
     const bottomSilkTracks = tracks.filter(t => t.layer === "bottomSilk");
     const bottomSilkArcs = arcs.filter(a => a.layer === "bottomSilk");
     const bottomSilkMesh = buildSilkscreenMesh(bottomSilkTracks, bottomSilkArcs, SILK_BOTTOM_Z, silkMat);
-    if (bottomSilkMesh) group.add(bottomSilkMesh);
+    if (bottomSilkMesh) { bottomSilkMesh.renderOrder = 3; group.add(bottomSilkMesh); }
 
     const fabTracks = tracks.filter(t => t.layer === "fab");
     const fabArcs = arcs.filter(a => a.layer === "fab");
     const fabMesh = buildSilkscreenMesh(fabTracks, fabArcs, SILK_TOP_Z, fabMat);
-    if (fabMesh) group.add(fabMesh);
+    if (fabMesh) { fabMesh.renderOrder = 3; group.add(fabMesh); }
 
-    return group;
+    return { group, setBoardOpacity, setHighlightedPin, padMeshes, disposeExtraMaterials };
 }
 
-export async function showModel(container, payload, signal) {
-    const steps = payload.models.filter(model => model.format === "step");
+export async function preloadSteps(payload, signal) {
+    if (!payload || payload._stepMeshes) return;
+    const steps = (payload.models || []).filter(model => model.format === "step");
+    if (!steps.length) return;
     const meshes = await readSteps(steps, signal);
+    signal.throwIfAborted();
+    payload._stepMeshes = meshes;
+}
+
+export async function showModel(container, payload, signal, options = {}) {
+    const steps = payload.models.filter(model => model.format === "step");
+    const meshes = payload._stepMeshes || await readSteps(steps, signal);
+    if (steps.length && !payload._stepMeshes) payload._stepMeshes = meshes;
     signal.throwIfAborted();
 
     const scene = new Scene();
@@ -488,15 +650,35 @@ export async function showModel(container, payload, signal) {
         });
     };
 
-    let renderer, controls, resize, envTexture;
-    let onContextMenu, onDblClick;
+    let renderer, controls, resize, envTexture, footprintRef;
+    let onContextMenu, onDblClick, onControlStart, onPointerMove, onPointerLeave, onPointerDown, onPointerUp;
+    let animFrame = 0;
+    let finishAnim = null;
+    const cancelAnimation = () => {
+        if (animFrame) {
+            cancelAnimationFrame(animFrame);
+            animFrame = 0;
+        }
+        if (finishAnim) {
+            const done = finishAnim;
+            finishAnim = null;
+            done();
+        }
+    };
     const dispose = () => {
+        cancelAnimation();
         resize?.disconnect();
         if (renderer?.domElement) {
             if (onContextMenu) renderer.domElement.removeEventListener("contextmenu", onContextMenu);
             if (onDblClick) renderer.domElement.removeEventListener("dblclick", onDblClick);
+            if (onPointerMove) renderer.domElement.removeEventListener("pointermove", onPointerMove);
+            if (onPointerLeave) renderer.domElement.removeEventListener("pointerleave", onPointerLeave);
+            if (onPointerDown) renderer.domElement.removeEventListener("pointerdown", onPointerDown);
+            if (onPointerUp) renderer.domElement.removeEventListener("pointerup", onPointerUp);
         }
+        if (controls && onControlStart) controls.removeEventListener("start", onControlStart);
         controls?.dispose();
+        footprintRef?.disposeExtraMaterials?.();
         disposeGroup(root);
         envTexture?.dispose();
         renderer?.dispose();
@@ -512,8 +694,52 @@ export async function showModel(container, payload, signal) {
         const cadSize = cadBounds.getSize(new Vector3()).length();
         if (!Number.isFinite(cadSize) || cadSize <= 0) throw new Error("The 3D model contains no visible geometry.");
 
-        const footprintGroup = buildFootprintGroup(payload.footprint, cadBounds);
-        if (footprintGroup) root.add(footprintGroup);
+        const cadMaterialDefaults = new Map();
+        cadGroup.traverse(object => {
+            if (!object.isMesh) return;
+            object.renderOrder = 4;
+            const mats = Array.isArray(object.material) ? object.material : [object.material];
+            for (const mat of mats) {
+                if (mat && !cadMaterialDefaults.has(mat)) {
+                    cadMaterialDefaults.set(mat, {
+                        transparent: Boolean(mat.transparent),
+                        opacity: typeof mat.opacity === "number" ? mat.opacity : 1,
+                        depthWrite: mat.depthWrite !== false,
+                    });
+                }
+            }
+        });
+        const applyComponentOpacity = (value) => {
+            const alpha = Math.max(0, Math.min(1, Number(value)));
+            if (alpha <= 0.01) {
+                cadGroup.visible = false;
+                return;
+            }
+            cadGroup.visible = true;
+            const isTranslucent = alpha < 0.99;
+            for (const [mat, orig] of cadMaterialDefaults) {
+                if (isTranslucent) {
+                    mat.transparent = true;
+                    mat.opacity = Math.min(orig.opacity, alpha);
+                    mat.depthWrite = false;
+                } else {
+                    mat.transparent = orig.transparent;
+                    mat.opacity = orig.opacity;
+                    mat.depthWrite = orig.depthWrite;
+                }
+                mat.needsUpdate = true;
+            }
+        };
+        if (options.componentOpacity !== undefined) applyComponentOpacity(options.componentOpacity);
+
+        const footprint = buildFootprintGroup(payload.footprint, cadBounds);
+        footprintRef = footprint;
+        const footprintGroup = footprint?.group || null;
+        if (footprintGroup) {
+            if (options.boardOpacity !== undefined) footprint.setBoardOpacity(options.boardOpacity);
+            if (options.highlightedPin) footprint.setHighlightedPin(options.highlightedPin, Boolean(options.highlightedLocked));
+            root.add(footprintGroup);
+        }
 
         const totalBounds = new Box3().setFromObject(footprintGroup ? root : cadGroup);
         const size = totalBounds.getSize(new Vector3()).length();
@@ -531,9 +757,13 @@ export async function showModel(container, payload, signal) {
         fillLight.position.set(-1.6, 1.4, -0.8);
         scene.add(keyLight, fillLight);
 
+        const origin = new Vector3(0, 0, 0);
+        const isoPos = new Vector3(0.95, -1.25, 1.05).normalize().multiplyScalar(size * 1.65);
+        const topPos = new Vector3(0, -0.001, 1).normalize().multiplyScalar(size * 1.55);
+
         const camera = new PerspectiveCamera(38, 1, size / 1000, size * 100);
         camera.up.set(0, 0, 1);
-        camera.position.set(0.95, -1.25, 1.05).normalize().multiplyScalar(size * 1.65);
+        camera.position.copy(isoPos);
         renderer = new WebGLRenderer({ antialias: true });
         renderer.toneMapping = ACESFilmicToneMapping;
         renderer.toneMappingExposure = 1.08;
@@ -555,15 +785,120 @@ export async function showModel(container, payload, signal) {
         controls.panSpeed = 1.0;
         controls.minDistance = size * 0.12;
         controls.maxDistance = size * 12;
+        controls.target.copy(origin);
+        controls.update();
         controls.saveState();
         const render = () => renderer.render(scene, camera);
+
+        const reducedMotion = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+        const toSphericalZ = (offset) => {
+            const r = Math.max(size * 0.05, offset.length());
+            const polar = Math.acos(MathUtils.clamp(offset.z / r, -1, 1));
+            const azim = Math.atan2(offset.y, offset.x);
+            return { r, polar, azim };
+        };
+        const animateCamera = (endPos, endTarget, durationMs = 360) => {
+            cancelAnimation();
+            if (reducedMotion || durationMs <= 0) {
+                controls.target.copy(endTarget);
+                camera.position.copy(endPos);
+                controls.update();
+                render();
+                return Promise.resolve();
+            }
+            const startTarget = controls.target.clone();
+            const startS = toSphericalZ(camera.position.clone().sub(startTarget));
+            const endS = toSphericalZ(endPos.clone().sub(endTarget));
+            let dAzim = endS.azim - startS.azim;
+            while (dAzim > Math.PI) dAzim -= Math.PI * 2;
+            while (dAzim < -Math.PI) dAzim += Math.PI * 2;
+            const t0 = performance.now();
+            return new Promise(resolve => {
+                finishAnim = resolve;
+                const step = (now) => {
+                    const p = Math.min(1, (now - t0) / durationMs);
+                    const ease = 1 - Math.pow(1 - p, 3);
+                    const r = MathUtils.lerp(startS.r, endS.r, ease);
+                    const polar = MathUtils.lerp(startS.polar, endS.polar, ease);
+                    const azim = startS.azim + dAzim * ease;
+                    const sinP = Math.sin(polar);
+                    controls.target.lerpVectors(startTarget, endTarget, ease);
+                    camera.position.set(
+                        controls.target.x + r * sinP * Math.cos(azim),
+                        controls.target.y + r * sinP * Math.sin(azim),
+                        controls.target.z + r * Math.cos(polar)
+                    );
+                    controls.update();
+                    render();
+                    if (p < 1) {
+                        animFrame = requestAnimationFrame(step);
+                    } else {
+                        animFrame = 0;
+                        const done = finishAnim;
+                        finishAnim = null;
+                        done?.();
+                    }
+                };
+                animFrame = requestAnimationFrame(step);
+            });
+        };
+
+        onControlStart = () => cancelAnimation();
+        controls.addEventListener("start", onControlStart);
         onContextMenu = event => event.preventDefault();
         onDblClick = () => {
-            controls.reset();
-            render();
+            animateCamera(isoPos, origin, 280);
+        };
+        const raycaster = new Raycaster();
+        const pointerNdc = new Vector2();
+        let lastHoveredPad = null;
+        let clickStart = null;
+        const pickPadNum = (event) => {
+            if (!footprint?.padMeshes?.length) return null;
+            const rect = renderer.domElement.getBoundingClientRect();
+            if (!rect.width || !rect.height) return null;
+            pointerNdc.set(
+                ((event.clientX - rect.left) / rect.width) * 2 - 1,
+                -((event.clientY - rect.top) / rect.height) * 2 + 1
+            );
+            raycaster.setFromCamera(pointerNdc, camera);
+            const hits = raycaster.intersectObjects(footprint.padMeshes, false);
+            return hits.length ? (hits[0].object.userData.padNum || null) : null;
+        };
+        onPointerMove = event => {
+            if (event.buttons !== 0) return;
+            const num = pickPadNum(event);
+            renderer.domElement.style.cursor = num ? "pointer" : "";
+            if (num !== lastHoveredPad) {
+                lastHoveredPad = num;
+                options.onPadHover?.(num);
+            }
+        };
+        onPointerLeave = () => {
+            renderer.domElement.style.cursor = "";
+            if (lastHoveredPad !== null) {
+                lastHoveredPad = null;
+                options.onPadHover?.(null);
+            }
+        };
+        onPointerDown = event => {
+            if (event.button === 0) clickStart = { x: event.clientX, y: event.clientY };
+        };
+        onPointerUp = event => {
+            if (event.button !== 0 || !clickStart) return;
+            const moved = Math.hypot(event.clientX - clickStart.x, event.clientY - clickStart.y);
+            clickStart = null;
+            if (moved <= 4) {
+                const num = pickPadNum(event);
+                options.onPadClick?.(num);
+            }
         };
         renderer.domElement.addEventListener("contextmenu", onContextMenu);
         renderer.domElement.addEventListener("dblclick", onDblClick);
+        renderer.domElement.addEventListener("pointermove", onPointerMove);
+        renderer.domElement.addEventListener("pointerleave", onPointerLeave);
+        renderer.domElement.addEventListener("pointerdown", onPointerDown);
+        renderer.domElement.addEventListener("pointerup", onPointerUp);
         const fit = () => {
             const width = container.clientWidth, height = container.clientHeight;
             if (!width || !height) return;
@@ -575,8 +910,41 @@ export async function showModel(container, payload, signal) {
         controls.addEventListener("change", render);
         resize = new ResizeObserver(fit);
         resize.observe(container);
-        fit();
-        return dispose;
+        if (options.animateFromTop !== false && !reducedMotion) {
+            camera.position.copy(topPos);
+            controls.target.copy(origin);
+            controls.update();
+            fit();
+            animateCamera(isoPos, origin, 380);
+        } else {
+            fit();
+        }
+        return {
+            dispose,
+            hasFootprint: Boolean(footprint),
+            setBoardOpacity(value) {
+                if (!footprint) return;
+                footprint.setBoardOpacity(value);
+                render();
+            },
+            setComponentOpacity(value) {
+                applyComponentOpacity(value);
+                render();
+            },
+            setComponentVisible(visible) {
+                applyComponentOpacity(visible ? 1 : 0);
+                render();
+            },
+            setHighlightedPin(pinNum, locked = false) {
+                if (!footprint) return false;
+                const matched = footprint.setHighlightedPin(pinNum, locked);
+                render();
+                return matched;
+            },
+            animateToTop(durationMs = 260) {
+                return animateCamera(topPos, origin, durationMs);
+            },
+        };
     } catch (error) {
         dispose();
         throw error;

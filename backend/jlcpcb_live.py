@@ -3,6 +3,7 @@
 import concurrent.futures
 import json
 import os
+import re
 import threading
 import time
 from collections import Counter, OrderedDict
@@ -19,12 +20,112 @@ HEADERS = {
 }
 SEARCH_CACHE_TTL = 45.0
 SEARCH_CACHE_MAX = 96
+ATTR_CACHE_TTL = 600.0
+ATTR_CACHE_MAX = 256
 PART_CACHE_MAX = 4000
 PERSIST_CACHE_MAX = 600
 
 _LOCK = threading.Lock()
 _SEARCH_CACHE: OrderedDict[str, tuple[float, tuple[int, int, list[dict]]]] = OrderedDict()
+_IN_FLIGHT: dict[str, threading.Event] = {}
+_ATTR_CACHE: OrderedDict[tuple[str, str, bool], tuple[float, dict]] = OrderedDict()
+_FACET_CACHE: OrderedDict[str, tuple[float, list[dict]]] = OrderedDict()
 _PART_CACHE: OrderedDict[str, dict] = OrderedDict()
+
+# Concise UI labels for verbose JLCPCB attribute names (keys stay exact for JLCPCB API).
+_ATTR_LABELS = {
+    "Power(Watts)": "Power",
+    "Voltage-Supply(Max)": "Max Voltage",
+    "Voltage - Supply": "Supply Voltage",
+    "Voltage - Input": "Input Voltage",
+    "Voltage - Input (Max)": "Max Vin",
+    "Voltage - Input (Min)": "Min Vin",
+    "Voltage - Output": "Output Voltage",
+    "Voltage - Output (Min/Fixed)": "Output Voltage",
+    "Voltage - Rated": "Voltage",
+    "Voltage Rating": "Voltage",
+    "Drain to Source Voltage": "Vds",
+    "Drain-Source Voltage (Vdss)": "Vds",
+    "Current - Continuous Drain(Id)": "Id",
+    "Current - Continuous Drain (Id) @ 25°C": "Id",
+    "Current - Output": "Output Current",
+    "Current - Average Rectified (Io)": "Current (Io)",
+    "Current - Rating": "Current",
+    "Current Rating": "Current",
+    "Current - Saturation (Isat)": "Isat",
+    "DC Resistance (DCR)": "DCR",
+    "Temperature Coefficient": "Temp Coeff",
+    "Voltage - Reverse Standoff (Typ)": "Standoff V",
+    "Voltage - Breakdown (Min)": "Breakdown V",
+    "Voltage - Clamping (Max) @ Ipp": "Clamping V",
+    "Voltage - Forward (Vf) (Max) @ If": "Vf",
+    "Forward Voltage (Vf)": "Vf",
+    "Forward Voltage": "Vf",
+    "Number of Contacts": "Contacts",
+    "Number of Positions": "Positions",
+    "Number of Channels": "Channels",
+    "Number of Outputs": "Outputs",
+    "Number of Circuits": "Circuits",
+    "Number of Pins": "Pins",
+    "Number of Ports": "Ports",
+    "Number of Rows": "Rows",
+    "Number of I/O": "I/O Pins",
+    "Connector Type": "Connector",
+    "Mounting Type": "Mounting",
+    "Pd - Power Dissipation": "Power (Pd)",
+    "Gate Threshold Voltage (Vgs(th))": "Vgs(th)",
+    "Gate Charge(Qg)": "Qg",
+    "Frequency Tolerance": "Freq Tol",
+    "Load Capacitance": "Load Cap",
+    "Program Memory Size": "Flash",
+    "Impedance @ Frequency": "Impedance",
+    "Switching Frequency": "Switch Freq",
+    "Output Configuration": "Polarity",
+    "Emitted Color": "Color",
+}
+
+# Engineering priority order (lower index = surfaced earlier as a quick filter).
+_ATTR_PRIORITY = [
+    # Primary values
+    "Resistance", "Capacitance", "Inductance", "Impedance @ Frequency", "Frequency",
+    # Semiconductor / Power core specs
+    "Type", "Channel Type", "FET Feature", "Topology", "Connector Type", "Contact Form",
+    "Output Voltage", "Voltage - Output", "Voltage - Output (Min/Fixed)",
+    "Output Current", "Current - Output", "Output Type", "Output Configuration",
+    "Drain to Source Voltage", "Drain-Source Voltage (Vdss)",
+    "Current - Continuous Drain(Id)", "Current - Continuous Drain (Id) @ 25°C",
+    "RDS(on)", "Gate Threshold Voltage (Vgs(th))",
+    "Voltage Rating", "Voltage - Rated", "Voltage - Reverse Standoff (Typ)",
+    "Voltage - Breakdown (Min)", "Breakdown Voltage", "Zener Voltage",
+    "Forward Voltage (Vf)", "Forward Voltage", "Voltage - Forward (Vf) (Max) @ If",
+    "Current Rating", "Current - Rating", "Current - Average Rectified (Io)",
+    "Current - Saturation (Isat)", "Holding Current (Ih)", "Current - Hold (Ih) (Max)",
+    "Tolerance", "Temperature Coefficient", "Dielectric", "Power(Watts)", "Pd - Power Dissipation",
+    "DC Resistance (DCR)", "Voltage-Supply(Max)", "Voltage - Supply", "Voltage - Input",
+    "Voltage - Input (Max)", "Operating Voltage", "Coil Voltage",
+    # Logic / MCU / Crystal / Interface
+    "Core Processor", "CPU Core", "Architecture", "Program Memory Size", "FLASH", "RAM",
+    "Memory Size", "Interface", "Protocol", "Protocol Standard", "Data Rate",
+    "Number of Channels", "Number of Outputs", "Number of Circuits",
+    "Load Capacitance", "Frequency Tolerance", "Switching Frequency", "Gain Bandwidth Product",
+    # Connectors / Opto / Electromechanical
+    "Number of Contacts", "Number of Positions", "Pitch", "Gender", "Mounting Type",
+    "Number of Pins", "Number of Rows", "Number of Ports", "Number of I/O",
+    "Color", "Emitted Color", "Wavelength", "Luminous Intensity", "Forward Current",
+    "Isolation Voltage", "Current Transfer Ratio (CTR)", "Actuator Type", "Switch Function",
+    "Output", "Sensor Type", "Sensing Range", "Resolution (Bits)", "Sampling Rate",
+]
+_PRIORITY_MAP = {name.casefold(): idx for idx, name in enumerate(_ATTR_PRIORITY)}
+
+_LOW_PRIORITY_ATTRS = {
+    "operating temperature", "operating temp", "storage temperature",
+    "moisture sensitivity level", "msl", "rohs", "packaging", "package / case",
+    "supplier device package", "weight", "length", "width", "height", "thickness",
+    "height - seated (max)", "size / dimension", "qualification", "grade",
+    "lead free status", "reach status", "series", "base product number",
+    "input capacitance(ciss)", "reverse transfer capacitance (crss@vds)",
+    "gate charge(qg)", "esr (equivalent series resistance)",
+}
 
 
 class SearchCancelled(Exception):
@@ -66,11 +167,15 @@ def cached_datasheet(code):
 def clear_cache():
     with _LOCK:
         _SEARCH_CACHE.clear()
+        _ATTR_CACHE.clear()
+        _FACET_CACHE.clear()
 
 
 def clear_all_caches():
     with _LOCK:
         _SEARCH_CACHE.clear()
+        _ATTR_CACHE.clear()
+        _FACET_CACHE.clear()
         _PART_CACHE.clear()
 
 
@@ -236,6 +341,13 @@ def _build_payload(*, page=0, sort=("stock", True), query="", family="", subgrou
         payload["componentSpecificationList"] = list(chosen["package"])
     if chosen.get("maker"):
         payload["componentBrandList"] = list(chosen["maker"])
+    attr_filters = [
+        {key: list(vals)}
+        for key, vals in chosen.items()
+        if key not in ("package", "maker", "part_class") and vals
+    ]
+    if attr_filters:
+        payload["componentAttributeList"] = attr_filters
     return payload
 
 
@@ -258,30 +370,47 @@ def _search_page(*, page=0, sort=("stock", True), query="", family="", subgroup=
         in_stock_only=in_stock_only, page_size=page_size,
     )
     key = _cache_key(payload)
-    now = time.monotonic()
-    with _LOCK:
-        cached = _SEARCH_CACHE.get(key)
-        if cached is not None and now - cached[0] < SEARCH_CACHE_TTL:
+    while True:
+        now = time.monotonic()
+        with _LOCK:
+            cached = _SEARCH_CACHE.get(key)
+            if cached is not None and now - cached[0] < SEARCH_CACHE_TTL:
+                _SEARCH_CACHE.move_to_end(key)
+                p_num, tot, rows = cached[1]
+                return p_num, tot, [dict(r) for r in rows]
+            waiter = _IN_FLIGHT.get(key)
+            if waiter is None:
+                waiter = threading.Event()
+                _IN_FLIGHT[key] = waiter
+                owner = True
+            else:
+                owner = False
+        if not owner:
+            waiter.wait(timeout=16.0)
+            continue
+        break
+
+    try:
+        response = _post_json(SEARCH_API, payload)
+        if response.get("code") != 200:
+            raise RuntimeError(response.get("message") or "JLCPCB live catalog request failed.")
+        page_info = (response.get("data") or {}).get("componentPageInfo") or {}
+        total = int(page_info.get("total") or 0)
+        raw_items = page_info.get("list") or []
+        rows = [_parse_item(item) for item in raw_items if isinstance(item, dict) and item.get("componentCode")]
+        actual_page = min(page, max(0, (total - 1) // page_size)) if total else 0
+
+        with _LOCK:
+            _SEARCH_CACHE[key] = (time.monotonic(), (actual_page, total, [dict(r) for r in rows]))
             _SEARCH_CACHE.move_to_end(key)
-            p_num, tot, rows = cached[1]
-            return p_num, tot, [dict(r) for r in rows]
-
-    response = _post_json(SEARCH_API, payload)
-    if response.get("code") != 200:
-        raise RuntimeError(response.get("message") or "JLCPCB live catalog request failed.")
-    page_info = (response.get("data") or {}).get("componentPageInfo") or {}
-    total = int(page_info.get("total") or 0)
-    raw_items = page_info.get("list") or []
-    rows = [_parse_item(item) for item in raw_items if isinstance(item, dict) and item.get("componentCode")]
-    actual_page = min(page, max(0, (total - 1) // page_size)) if total else 0
-
-    with _LOCK:
-        _SEARCH_CACHE[key] = (time.monotonic(), (actual_page, total, [dict(r) for r in rows]))
-        _SEARCH_CACHE.move_to_end(key)
-        while len(_SEARCH_CACHE) > SEARCH_CACHE_MAX:
-            _SEARCH_CACHE.popitem(last=False)
-
-    return actual_page, total, rows
+            while len(_SEARCH_CACHE) > SEARCH_CACHE_MAX:
+                _SEARCH_CACHE.popitem(last=False)
+        return actual_page, total, rows
+    finally:
+        with _LOCK:
+            ev = _IN_FLIGHT.pop(key, None)
+            if ev is not None:
+                ev.set()
 
 
 def search(*, page=0, sort=("stock", True), query="", family="", subgroup="",
@@ -361,47 +490,274 @@ def search(*, page=0, sort=("stock", True), query="", family="", subgroup="",
     return actual_page, total, rows
 
 
+def attr_label(key):
+    if key == "package":
+        return "Package"
+    if key == "maker":
+        return "Manufacturer"
+    if key == "part_class":
+        return "JLCPCB class"
+    return _ATTR_LABELS.get(key, key)
+
+
+def _rank_attributes(rows):
+    """Score live JLCPCB attributes from sampled rows into recommended quick filters & all keys."""
+    if not rows:
+        return [], []
+    coverage = Counter()
+    uniques = {}
+    packages = set()
+    for row in rows:
+        pkg = str(row.get("package") or "").strip()
+        if pkg:
+            packages.add(pkg)
+        specs = row.get("specs") or {}
+        if not isinstance(specs, dict):
+            continue
+        for key, val in specs.items():
+            k = str(key or "").strip()
+            v = str(val or "").strip()
+            if not k or not v or v == "-":
+                continue
+            coverage[k] += 1
+            bucket = uniques.get(k)
+            if bucket is None:
+                uniques[k] = {v}
+            else:
+                bucket.add(v)
+
+    sample_n = len(rows)
+    min_cov = max(2, int(sample_n * 0.15))
+
+    def sort_key(name):
+        low = name.casefold()
+        cov = coverage[name]
+        uniq = len(uniques.get(name, ()))
+        is_low = 1 if low in _LOW_PRIORITY_ATTRS else 0
+        # Penalize constants (only 1 distinct value) or ultra-sparse keys
+        flat_penalty = 1 if uniq < 2 else 0
+        prio = _PRIORITY_MAP.get(low, 250)
+        # Prefer high coverage & curated priority
+        return (flat_penalty, is_low, prio, -cov, -uniq, low)
+
+    all_attrs = sorted(coverage.keys(), key=sort_key)
+
+    recommended = []
+    if len(packages) >= 2:
+        recommended.append(["package", "Package"])
+    for name in all_attrs:
+        if len(recommended) >= 6:
+            break
+        low = name.casefold()
+        if low in _LOW_PRIORITY_ATTRS:
+            continue
+        if coverage[name] < min_cov or len(uniques.get(name, ())) < 2:
+            continue
+        recommended.append([name, attr_label(name)])
+
+    # If a niche subcategory had few high-priority attrs, backfill with remaining multi-valued specs
+    if len(recommended) < 4:
+        seen = {pair[0] for pair in recommended}
+        for name in all_attrs:
+            if len(recommended) >= 5:
+                break
+            if name in seen or len(uniques.get(name, ())) < 2:
+                continue
+            recommended.append([name, attr_label(name)])
+            seen.add(name)
+
+    return recommended, all_attrs
+
+
+def _cached_search_page(*, page=0, sort=("stock", True), query="", family="", subgroup="",
+                        selected=None, basic_only=False, in_stock_only=True, page_size=catalog.PAGE_SIZE):
+    payload = _build_payload(
+        page=page, sort=sort, query=query, family=family,
+        subgroup=subgroup, selected=selected, basic_only=basic_only,
+        in_stock_only=in_stock_only, page_size=page_size,
+    )
+    key = _cache_key(payload)
+    now = time.monotonic()
+    with _LOCK:
+        cached = _SEARCH_CACHE.get(key)
+        if cached is not None and now - cached[0] < SEARCH_CACHE_TTL:
+            _SEARCH_CACHE.move_to_end(key)
+            p_num, tot, rows = cached[1]
+            return p_num, tot, [dict(r) for r in rows]
+    return None
+
+
+def _sample_facet_rows(*, query="", family="", subgroup="", selected=None,
+                       basic_only=False, in_stock_only=True):
+    """Return (rows, exact) instantly when page 0 is warm, warming page 1 in the background."""
+    params = dict(
+        sort=("stock", True), query=query, family=family, subgroup=subgroup,
+        selected=selected, basic_only=basic_only, in_stock_only=in_stock_only,
+    )
+    hit0 = _cached_search_page(page=0, **params)
+    if hit0 is not None:
+        _, total0, rows0 = hit0
+        rows = list(rows0)
+        if (family or subgroup) and total0 > catalog.PAGE_SIZE:
+            hit1 = _cached_search_page(page=1, **params)
+            if hit1 is not None:
+                rows.extend(hit1[2])
+            else:
+                threading.Thread(target=lambda: _search_page(page=1, **params), daemon=True).start()
+        return rows, total0 <= len(rows)
+
+    _, total0, rows0 = _search_page(page=0, **params)
+    rows = list(rows0)
+    if (family or subgroup) and total0 > catalog.PAGE_SIZE:
+        hit1 = _cached_search_page(page=1, **params)
+        if hit1 is not None:
+            rows.extend(hit1[2])
+        else:
+            threading.Thread(target=lambda: _search_page(page=1, **params), daemon=True).start()
+    return rows, total0 <= len(rows)
+
+
+def discover_attributes(family="", subgroup="", *, in_stock_only=True):
+    cache_key = (str(family or ""), str(subgroup or ""), bool(in_stock_only))
+    now = time.monotonic()
+    with _LOCK:
+        hit = _ATTR_CACHE.get(cache_key)
+        if hit is not None and now - hit[0] < ATTR_CACHE_TTL:
+            _ATTR_CACHE.move_to_end(cache_key)
+            return hit[1]
+
+    if not family and not subgroup:
+        return {"recommended": [], "keys": list(catalog.FIELDS)}
+
+    _, total, rows = _search_page(
+        page=0, sort=("stock", True), family=family, subgroup=subgroup,
+        in_stock_only=in_stock_only,
+    )
+    # Pre-warm facet scope (page 1) in the background so clicking any quick filter opens instantly!
+    if total > catalog.PAGE_SIZE:
+        threading.Thread(
+            target=lambda: _sample_facet_rows(family=family, subgroup=subgroup, in_stock_only=in_stock_only),
+            daemon=True,
+        ).start()
+    recommended, attrs = _rank_attributes(rows)
+    all_keys = list(catalog.FIELDS) + [k for k in attrs if k not in catalog.FIELDS]
+    result = {"recommended": recommended, "keys": all_keys}
+    with _LOCK:
+        _ATTR_CACHE[cache_key] = (time.monotonic(), result)
+        _ATTR_CACHE.move_to_end(cache_key)
+        while len(_ATTR_CACHE) > ATTR_CACHE_MAX:
+            _ATTR_CACHE.popitem(last=False)
+    return result
+
+
+_UNIT_NUM_RE = re.compile(
+    r"^[±+-]?\s*(\d+(?:\.\d+)?)\s*([pnumµμkKMG]?)\s*(?:Ω|ohm|ohms|f|h|r|v|a|w|hz|mm|cm|m|s|db|%|ppm|p)?\b",
+    re.I,
+)
+
+
+def _sort_number(text):
+    mag = catalog.magnitude(text)
+    if mag is not None:
+        return mag
+    head = str(text or "").split("@", 1)[0].strip().replace(",", ".")
+    match = _UNIT_NUM_RE.match(head)
+    if not match:
+        return None
+    num = float(match.group(1))
+    prefix = match.group(2).replace("µ", "u").replace("μ", "u")
+    if prefix == "K":
+        prefix = "k"
+    return num * catalog.PREFIXES.get(prefix, 1.0)
+
+
+def _sort_facet_options(key, counts):
+    items = list(counts.items())
+    if key not in ("package", "maker", "part_class") and len(items) >= 2:
+        parsed = []
+        numeric_hits = 0
+        for opt, cnt in items:
+            mag = _sort_number(opt)
+            if mag is not None:
+                numeric_hits += 1
+            parsed.append((opt, cnt, mag))
+        if numeric_hits / len(items) >= 0.65:
+            parsed.sort(key=lambda t: (t[2] is None, t[2] if t[2] is not None else 0.0, -t[1], t[0].lower()))
+            return [(opt, cnt) for opt, cnt, _ in parsed]
+    items.sort(key=lambda item: (-item[1], item[0].lower(), item[0]))
+    return items
+
+
 def facet_options(key, term="", page=0, *, query="", family="", subgroup="",
                   selected=None, basic_only=False, in_stock_only=True, **_extra):
-    term_low = str(term or "").strip().lower()
+    term_clean = str(term or "").strip()
+    term_low = term_clean.lower()
     if key == "part_class":
         options = [(name, 0) for name in ("Basic", "Preferred", "Extended") if not term_low or term_low in name.lower()]
         start = page * catalog.FACET_SIZE
         chunk = options[start:start + catalog.FACET_SIZE]
         return chunk, len(options) > start + catalog.FACET_SIZE
 
-    if key not in ("package", "maker"):
+    if not key:
         return [], False
 
     # Sample top live parts in the current scope (ignoring the facet being edited).
     other_selected = {k: v for k, v in (selected or {}).items() if k != key and v}
     counts = Counter()
-    for sample_page in (0, 1):
-        _, total, rows = _search_page(
-            page=sample_page, sort=("stock", True), query=query, family=family,
-            subgroup=subgroup, selected=other_selected, basic_only=basic_only,
-            in_stock_only=in_stock_only,
-        )
-        for row in rows:
-            val = str(row.get(key) or "").strip()
-            if val:
-                counts[val] += 1
-        if len(rows) < catalog.PAGE_SIZE or total <= (sample_page + 1) * catalog.PAGE_SIZE:
-            break
+    is_builtin = key in ("package", "maker")
 
-    # Also ensure currently selected choices stay visible even if outside top 160.
+    rows, exact = _sample_facet_rows(
+        query=query, family=family, subgroup=subgroup,
+        selected=other_selected, basic_only=basic_only,
+        in_stock_only=in_stock_only,
+    )
+    for row in rows:
+        val = str(row.get(key) or "").strip() if is_builtin else str((row.get("specs") or {}).get(key) or "").strip()
+        if val and val != "-":
+            counts[val] += 1
+
+    # Ensure currently selected choices stay visible even if outside sampled pages.
     for val in (selected or {}).get(key) or ():
         if val and val not in counts:
             counts[val] = 0
 
-    filtered = [
-        (opt, cnt) for opt, cnt in counts.items()
+    matched = {
+        opt: cnt for opt, cnt in counts.items()
         if not term_low or term_low in opt.lower()
-    ]
-    filtered.sort(key=lambda item: (-item[1], item[0].lower(), item[0]))
+    }
+
+    # Only probe live JLCPCB by keyword when the user typed >= 2 chars and there are zero local matches.
+    if len(term_clean) >= 2 and not matched:
+        probe_query = f"{query} {term_clean}".strip() if query else term_clean
+        try:
+            _, _, probed = _search_page(
+                page=0, sort=("stock", True), query=probe_query, family=family,
+                subgroup=subgroup, selected=other_selected, basic_only=basic_only,
+                in_stock_only=in_stock_only,
+            )
+            for row in probed:
+                val = str(row.get(key) or "").strip() if is_builtin else str((row.get("specs") or {}).get(key) or "").strip()
+                if val and val != "-" and term_low in val.lower() and val not in matched:
+                    matched[val] = 1
+            exact = False
+        except (OSError, ValueError, RuntimeError):
+            pass
+
+    ordered = _sort_facet_options(key, matched)
     start = page * catalog.FACET_SIZE
-    chunk = filtered[start:start + catalog.FACET_SIZE]
-    return chunk, len(filtered) > start + catalog.FACET_SIZE
+    chunk = [(opt, cnt if exact else 0) for opt, cnt in ordered[start:start + catalog.FACET_SIZE]]
+    return chunk, len(ordered) > start + catalog.FACET_SIZE
+
+
+def count_matches(*, query="", family="", subgroup="", selected=None,
+                  basic_only=False, in_stock_only=True, **_extra):
+    """Lightweight live count of matching parts using pageSize=1."""
+    _, total, _ = _search_page(
+        page=0, sort=("stock", True), query=query, family=family,
+        subgroup=subgroup, selected=selected, basic_only=basic_only,
+        in_stock_only=in_stock_only, page_size=1,
+    )
+    return int(total)
 
 
 def lookup(code):

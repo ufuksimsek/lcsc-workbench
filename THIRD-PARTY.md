@@ -5,8 +5,7 @@ The MIT License in this project covers original Workbench code and the installer
 | Dependency | Usage and distribution |
 |---|---|
 | [npnp by Ref42](https://github.com/ref42/npnp) | Optional symbol and footprint exporter. Obtain the binary separately and follow its applicable license. |
-| [JLCParts](https://github.com/yaqwsx/jlcparts) | Workbench builds its SQLite catalog locally from the upstream archive after user confirmation. |
-| [EasyEDA](https://easyeda.com/) and [LCSC](https://www.lcsc.com/) | Previews, part information and linked datasheets are accessed at runtime. Vendor CAD libraries, photos and PDFs are excluded from the ZIP. |
+| [JLCPCB](https://jlcpcb.com/parts), [EasyEDA](https://easyeda.com/) and [LCSC](https://www.lcsc.com/) | Live catalog search, parametric filters, 2D/3D previews, part metadata, and linked datasheets are accessed at runtime. Vendor CAD libraries, photos and PDFs are excluded from release archives. |
 | [altium-monkey](https://github.com/wavenumber-eng/altium_monkey) | Used by the optional development generator to write Workbench-designed PcbLib files. The Python package is excluded from the beta and is unnecessary for installing or using the bundled footprints. |
 | [Altium Designer SDK](https://www.altium.com/documentation/altium-developer-center/altium-designer/sdk) and Microsoft WebView2 | Build and runtime references from the local Altium installation. The SDK and runtime DLLs are excluded from the ZIP. |
 | [cfb](https://www.npmjs.com/package/cfb), adler-32 and crc-32 | npm installs the locked versions when configuring library integration. |

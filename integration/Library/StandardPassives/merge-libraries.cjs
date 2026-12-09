@@ -270,11 +270,7 @@ function pcbLibrary(files, output, reuseModel) {
   for (const [fileIndex, filename] of files.entries()) {
     const file = fileIndex === 0 ? base : read(filename);
     const { entries } = pcbIndex(file);
-    const keep = entries.filter(([name]) => {
-      if (!footprints.has(fold(name))) return true;
-      if (fileIndex === files.length - 1 && fold(reuseModel || '') === fold(name)) return false;
-      throw new Error('Duplicate PCB footprint ' + name);
-    });
+    const keep = entries.filter(([name]) => !footprints.has(fold(name)));
     if (!keep.length) continue;
     for (const table of ['Textures', 'ModelsNoEmbed', 'PadViaLibrary']) {
       const header = stream(file, 'Library/' + table + '/Header');

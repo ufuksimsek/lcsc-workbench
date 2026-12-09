@@ -1,3 +1,4 @@
+import base64
 import json
 import subprocess
 import sys
@@ -113,6 +114,33 @@ class LiveJlcpcbTests(unittest.TestCase):
         finally:
             catalog.download = orig_download
             jlcpcb_live.clear_all_caches()
+
+    def test_attribute_filters_ranking_and_natural_sort(self):
+        payload = jlcpcb_live._build_payload(
+            family="Resistors",
+            subgroup="Chip Resistor - Surface Mount",
+            selected={"package": ("0603",), "Resistance": ("10kΩ", "1kΩ"), "Tolerance": ("±1%",)},
+        )
+        self.assertEqual(payload["componentSpecificationList"], ["0603"])
+        self.assertEqual(
+            payload["componentAttributeList"],
+            [{"Resistance": ["10kΩ", "1kΩ"]}, {"Tolerance": ["±1%"]}],
+        )
+
+        rows = [
+            {"package": "0603", "specs": {"Resistance": "10kΩ", "Tolerance": "±1%", "Power(Watts)": "100mW", "Operating Temperature": "-55℃~+155℃", "Type": "Thick Film"}},
+            {"package": "0402", "specs": {"Resistance": "1kΩ", "Tolerance": "±5%", "Power(Watts)": "62.5mW", "Operating Temperature": "-55℃~+125℃", "Type": "Thick Film"}},
+            {"package": "0805", "specs": {"Resistance": "100Ω", "Tolerance": "±1%", "Power(Watts)": "125mW", "Operating Temperature": "-55℃~+155℃", "Type": "Thick Film"}},
+        ]
+        rec, all_attrs = jlcpcb_live._rank_attributes(rows)
+        rec_keys = [k for k, _ in rec]
+        self.assertEqual(rec_keys[:4], ["package", "Resistance", "Tolerance", "Power(Watts)"])
+        self.assertNotIn("Type", rec_keys)
+        self.assertNotIn("Operating Temperature", rec_keys)
+        self.assertIn("Operating Temperature", all_attrs)
+
+        ordered = jlcpcb_live._sort_facet_options("Resistance", {"10kΩ": 5, "100Ω": 1, "1kΩ": 9, "10Ω": 2})
+        self.assertEqual([v for v, _ in ordered], ["10Ω", "100Ω", "1kΩ", "10kΩ"])
 
     def test_live_focus_code_binary_search_and_cancellation(self):
         jlcpcb_live.clear_all_caches()
@@ -273,6 +301,68 @@ class CadPreviewSanitizerTests(unittest.TestCase):
         self.assertAlmostEqual(trans[1], 0.0, places=3)
         self.assertAlmostEqual(trans[2], -3.0, places=2)
 
+    def test_detailed_footprint_svg_renders_altium_layers(self):
+        import base64
+
+        sample_fp_svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="3980 2980 40 40">'
+            '<g c_origin="4000,3000" c_para="pre`IC?`package`SOIC-8`">'
+            '<g c_partid="part_pad" c_origin="3992,2995" layerid="1" number="1" c_rotation="0" c_width="4" c_height="2" c_shape="RECT" plated="Y">'
+            '<circle c_padhole="1" cx="3992" cy="2995" r="0"/></g>'
+            '<g c_partid="part_pad" c_origin="3992,3005" layerid="1" number="2" c_rotation="0" c_width="4" c_height="2" c_shape="RECT" plated="Y">'
+            '<circle c_padhole="1" cx="3992" cy="3005" r="0"/></g>'
+            '<g c_partid="part_pad" c_origin="4008,2995" layerid="1" number="3" c_rotation="0" c_width="4" c_height="2" c_shape="RECT" plated="Y">'
+            '<circle c_padhole="1" cx="4008" cy="2995" r="0"/></g>'
+            '<polyline points="3996 2992 4004 2992 4004 3008 3996 3008 3996 2992" stroke-width="0.6" layerid="3"/>'
+            '</g></svg>'
+        )
+        self.assertEqual(cad_preview._designator_from_svg(sample_fp_svg), "IC?")
+        fp = cad_preview.extract_footprint_from_svg(sample_fp_svg)
+        self.assertIsNotNone(fp)
+        self.assertEqual(len(fp["pads"]), 3)
+        self.assertEqual(len(fp["tracks"]), 1)
+
+        uri = cad_preview.render_detailed_footprint_svg(fp)
+        self.assertIsNotNone(uri)
+        self.assertTrue(uri.startswith("data:image/svg+xml;base64,"))
+        svg = base64.b64decode(uri.split(",", 1)[1]).decode("utf-8")
+        self.assertIn("#050607", svg)   # dark Altium background
+        self.assertIn("#00b42a", svg)   # green courtyard
+        self.assertIn("#7c148f", svg)   # purple soldermask expansion
+        self.assertIn("#ff2020", svg)   # top red copper pads
+        self.assertIn("#f5e814", svg)   # yellow silkscreen
+        self.assertIn("url(#bodyHatch)", svg)  # magenta 3D body hatch
+        self.assertIn('fill="#ff00ff"', svg)   # magenta pin 1 dot
+        self.assertIn(">1</text>", svg)        # pad pin numbers
+        self.assertIn(">2</text>", svg)
+        self.assertIn(">3</text>", svg)
+
+        # Multi-subpath SVG path must split on M without stray connecting lines
+        subpaths = cad_preview._svg_path_polylines("M 4000 3000 L 4010 3000 M 4000 3010 H 4010", 4000, 3000)
+        self.assertEqual(len(subpaths), 2)
+        self.assertEqual(len(subpaths[0]), 2)
+        self.assertEqual(len(subpaths[1]), 2)
+
+        sample_sym_svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="338.9 249.5 132.1 90.5">'
+            '<g c_partid="part_pin" c_spicepin="8" c_origin="350,270" c_rotation="180">'
+            '<path d="M350,270 h20"/><text>VIN</text><text>8</text></g>'
+            '<g c_partid="part_pin" c_spicepin="1" c_origin="460,270" c_rotation="0">'
+            '<path d="M460,270 h-20"/><text>VOUT</text><text>1</text></g>'
+            '</svg>'
+        )
+        sym_meta = cad_preview.extract_symbol_pins(sample_sym_svg)
+        self.assertIsNotNone(sym_meta)
+        self.assertEqual(len(sym_meta["pins"]), 2)
+        self.assertEqual(sym_meta["pins"][0]["num"], "8")
+        self.assertEqual(sym_meta["pins"][0]["name"], "VIN")
+        self.assertEqual((sym_meta["pins"][0]["x2"], sym_meta["pins"][0]["y2"]), (370.0, 270.0))
+
+        rot, trans = cad_preview._parse_pro_transform("599.999,100,0,90,0,0,0,-43.307,-118.11")
+        self.assertEqual(rot, [0.0, 0.0, 90.0])
+        self.assertAlmostEqual(trans[1], -1.1, places=2)
+        self.assertAlmostEqual(trans[2], -3.0, places=2)
+
 
 class PassiveFootprintRoutingTests(unittest.TestCase):
     def test_supported_chip_passives_resolve_bundled_footprints(self):
@@ -302,6 +392,29 @@ class PassiveFootprintRoutingTests(unittest.TestCase):
         self.assertIsNone(altium.standard_footprint(inductor))
         self.assertIsNone(altium.standard_footprint(electrolytic))
         self.assertIsNone(altium.standard_footprint(unusual_size))
+
+    def test_passive_category_and_standard_symbol_svg(self):
+        ferrite = {"family": "Filters", "subcategory": "Ferrite Beads", "description": "600Ω@100MHz 0603", "specs": {"Impedance @ Frequency": "600Ω@100MHz"}}
+        self.assertEqual(altium.passive_category(ferrite), "FerriteBeads")
+        self.assertEqual(altium.passive_display_value(ferrite, "FerriteBeads"), "600Ω@100MHz")
+        fb_svg = cad_preview.standard_passive_symbol_svg(ferrite, "FerriteBeads", value="600Ω@100MHz")
+        self.assertTrue(fb_svg.startswith("data:image/svg+xml;base64,"))
+        self.assertIn("FB?", base64.b64decode(fb_svg.split(",", 1)[1]).decode("utf-8"))
+
+        res = {"family": "Direnç", "subcategory": "Chip Resistor - Surface Mount", "description": "10kΩ 0603"}
+        iec_svg = cad_preview.standard_passive_symbol_svg(res, "Resistors", resistor_style="iec", passive_span="300", value="10kΩ")
+        ieee_svg = cad_preview.standard_passive_symbol_svg(res, "Resistors", resistor_style="ieee", passive_span="400", value="10kΩ")
+        self.assertIn("<rect ", base64.b64decode(iec_svg.split(",", 1)[1]).decode("utf-8"))
+        self.assertIn("<polyline ", base64.b64decode(ieee_svg.split(",", 1)[1]).decode("utf-8"))
+
+        res_array = {"family": "Direnç", "subcategory": "Resistor Networks, Arrays", "description": "10kΩ 4-resistor array"}
+        self.assertIsNone(cad_preview.standard_passive_symbol_svg(res_array, "Resistors", value="10kΩ"))
+
+        self.assertEqual(altium.clean_designator("IC"), "IC?")
+        self.assertEqual(altium.clean_designator("U?"), "U?")
+        self.assertEqual(altium.clean_designator(""), "")
+        with self.assertRaises(ValueError):
+            altium.clean_designator("123?")
 
 
 class JunctionRetargetTests(unittest.TestCase):

@@ -211,6 +211,7 @@ function crossReferences(file) {
     const source = string();
     const models = [];
     const modelSources = new Map();
+    const modelStreams = new Map();
     const modelCount = number();
     for (let model = 0; model < modelCount; model++) {
       const modelName = string();
@@ -222,12 +223,13 @@ function crossReferences(file) {
         if (type === 'PCBLIB' && CFB.find(container, stream)) {
           models.push(modelName);
           modelSources.set(modelName, filename);
+          modelStreams.set(modelName, stream);
         }
       }
     }
     const key = name.toUpperCase();
     if (result.has(key) || !CFB.find(container, symbolStream)) throw new Error(`Ambiguous or missing symbol ${name}`);
-    result.set(key, { name, source, models, modelSources, symbolStream });
+    result.set(key, { name, source, models, modelSources, modelStreams, symbolStream });
   }
   return { components: result, container };
 }
@@ -250,11 +252,18 @@ function schematicPins(source, symbol) {
     if (end > data.length || end <= at + 4) throw new Error('Bad schematic record');
     if ((size >>> 24) === 1) {
       const flagOffset = 15 + record[12];
+      const flag = record[flagOffset];
+      const pinLen = record.readInt16LE(flagOffset + 1);
+      const x = record.readInt16LE(flagOffset + 3);
+      const y = record.readInt16LE(flagOffset + 5);
+      const dir = flag & 3;
+      const hotX = dir === 0 ? x + pinLen : dir === 2 ? x - pinLen : x;
+      const hotY = dir === 1 ? y + pinLen : dir === 3 ? y - pinLen : y;
       const nameOffset = flagOffset + 11;
       const pinName = record.subarray(nameOffset + 1, nameOffset + 1 + record[nameOffset]).toString('latin1');
       const idStart = nameOffset + 1 + record[nameOffset];
       const id = record.subarray(idStart + 1, idStart + 1 + record[idStart]).toString('latin1');
-      pins.push({ pinName, id });
+      pins.push({ pinName, id, x, y, hotX, hotY, pinLen, dir });
     } else {
       graphics.push(record.toString('latin1'));
     }
@@ -263,10 +272,107 @@ function schematicPins(source, symbol) {
   return { pins, graphics };
 }
 
+function detectPolarizedPositivePin(pins, graphics) {
+  if (pins.length !== 2) return null;
+  const [pA, pB] = pins;
+  if (!['1', '2'].includes(pA.id) || !['1', '2'].includes(pB.id) || pA.id === pB.id) return null;
+
+  const posRe = /^(\+|\+ve|pos|positive|anode)$/i;
+  const negRe = /^(-|-ve|neg|negative|cathode)$/i;
+  const posNamed = pins.filter(pin => posRe.test(pin.pinName.trim()));
+  if (posNamed.length === 1) return posNamed[0].id;
+  const negNamed = pins.filter(pin => negRe.test(pin.pinName.trim()));
+  if (negNamed.length === 1) return negNamed[0].id === pA.id ? pB.id : pA.id;
+
+  const dx = pA.hotX - pB.hotX, dy = pA.hotY - pB.hotY;
+  const span = Math.hypot(dx, dy);
+  if (span < 1) return null;
+  const ux = dx / span, uy = dy / span;
+  const mx = (pA.hotX + pB.hotX) / 2, my = (pA.hotY + pB.hotY) / 2;
+  const sidePin = (px, py) => {
+    const proj = (px - mx) * ux + (py - my) * uy;
+    if (Math.abs(proj) < 0.5) return null;
+    return proj > 0 ? pA.id : pB.id;
+  };
+
+  const numField = (fields, key) => {
+    const val = fields.get(key.toUpperCase());
+    const frac = fields.get((key + '_FRAC').toUpperCase());
+    if (val === undefined && frac === undefined) return 0;
+    return (Number(val) || 0) + (Number(frac) || 0) / 100000;
+  };
+
+  const shortSegs = [];
+  const negVotes = new Set();
+
+  for (const raw of graphics) {
+    const fields = new Map();
+    for (const part of raw.replace(/\0+$/, '').split('|')) {
+      const eq = part.indexOf('=');
+      if (eq > 0) fields.set(part.slice(0, eq).toUpperCase(), part.slice(eq + 1));
+    }
+    const rec = Number(fields.get('RECORD'));
+    if (rec === 12) {
+      const ax = numField(fields, 'LOCATION.X'), ay = numField(fields, 'LOCATION.Y');
+      const side = sidePin(ax, ay);
+      if (side) negVotes.add(side);
+    } else if (rec === 6) {
+      const count = Number(fields.get('LOCATIONCOUNT')) || 0;
+      if (count >= 3) {
+        let sx = 0, sy = 0;
+        for (let i = 1; i <= count; i++) {
+          sx += numField(fields, `X${i}`);
+          sy += numField(fields, `Y${i}`);
+        }
+        const side = sidePin(sx / count, sy / count);
+        if (side) negVotes.add(side);
+      } else if (count === 2) {
+        const x1 = numField(fields, 'X1'), y1 = numField(fields, 'Y1');
+        const x2 = numField(fields, 'X2'), y2 = numField(fields, 'Y2');
+        const len = Math.hypot(x2 - x1, y2 - y1);
+        if (len >= 1.5 && len <= 7) {
+          shortSegs.push({ cx: (x1 + x2) / 2, cy: (y1 + y2) / 2, horiz: Math.abs(y2 - y1) < 0.6, vert: Math.abs(x2 - x1) < 0.6 });
+        }
+      }
+    } else if (rec === 13) {
+      const x1 = numField(fields, 'LOCATION.X'), y1 = numField(fields, 'LOCATION.Y');
+      const x2 = numField(fields, 'CORNER.X'), y2 = numField(fields, 'CORNER.Y');
+      const len = Math.hypot(x2 - x1, y2 - y1);
+      if (len >= 1.5 && len <= 7) {
+        shortSegs.push({ cx: (x1 + x2) / 2, cy: (y1 + y2) / 2, horiz: Math.abs(y2 - y1) < 0.6, vert: Math.abs(x2 - x1) < 0.6 });
+      }
+    } else if (rec === 14) {
+      const x1 = numField(fields, 'LOCATION.X'), y1 = numField(fields, 'LOCATION.Y');
+      const x2 = numField(fields, 'CORNER.X'), y2 = numField(fields, 'CORNER.Y');
+      const w = Math.abs(x2 - x1), h = Math.abs(y2 - y1);
+      if (Math.max(w, h) >= 1.5 && Math.max(w, h) <= 7 && Math.min(w, h) <= 1.2) {
+        shortSegs.push({ cx: (x1 + x2) / 2, cy: (y1 + y2) / 2, horiz: w > h, vert: h > w });
+      }
+    }
+  }
+
+  const plusVotes = new Set();
+  for (let i = 0; i < shortSegs.length; i++) {
+    for (let j = i + 1; j < shortSegs.length; j++) {
+      const a = shortSegs[i], b = shortSegs[j];
+      if (!((a.horiz && b.vert) || (a.vert && b.horiz))) continue;
+      if (Math.hypot(a.cx - b.cx, a.cy - b.cy) <= 1.2) {
+        const side = sidePin((a.cx + b.cx) / 2, (a.cy + b.cy) / 2);
+        if (side) plusVotes.add(side);
+      }
+    }
+  }
+
+  const plusPin = plusVotes.size === 1 ? [...plusVotes][0] : null;
+  const oppOfNeg = negVotes.size === 1 ? ([...negVotes][0] === pA.id ? pB.id : pA.id) : null;
+  if (plusPin && oppOfNeg && plusPin !== oppOfNeg) return null;
+  return plusPin || oppOfNeg;
+}
+
 function standardSource(job, folder = path.join(__dirname, 'Generated')) {
   const category = job.Category;
-  if (!['Resistors', 'Capacitors', 'Inductors'].includes(category)) return job.SchLib;
-  if (job.PartCount !== '1' || /\b(array|network)\b/i.test(job.Description)) {
+  if (!['Resistors', 'Capacitors', 'Inductors', 'FerriteBeads'].includes(category)) return job.SchLib;
+  if (job.PartCount !== '1' || /\b(array|network|potentiometer|trimmer|choke|transformer|coupled)\b/i.test(job.Description)) {
     if (job.StandardModel) throw new Error('The standard two-pad model cannot be used for this symbol');
     return job.SchLib;
   }
@@ -275,33 +381,61 @@ function standardSource(job, folder = path.join(__dirname, 'Generated')) {
     if (job.StandardModel) throw new Error('The standard model requires exactly two pins');
     return job.SchLib;
   }
-  let profile = category === 'Resistors' ? 'resistor' : category === 'Inductors' ? 'inductor' : 'capacitor';
-  const positive = pins.filter(pin => /^(\+|\+ve|pos|positive|anode)$/i.test(pin.pinName.trim()));
+  let profile = category === 'Resistors' ? 'resistor'
+    : category === 'Inductors' ? 'inductor'
+    : category === 'FerriteBeads' ? 'ferrite'
+    : 'capacitor';
+  let positivePin = null;
   const capacitorData = `${job.Description}\n${graphics.filter(record => /\|NAME=(Type|Category)\|/i.test(record)).join('\n')}`;
   const nonPolar = /\b(non[- ]?polar(?:ized)?|bipolar|bi[- ]polar)\b/i.test(capacitorData);
   const typicalPolar = /electrolytic|tantalum|supercapacitor|electric double layer|(?:^|\W)polarized(?:\W|$)/i.test(capacitorData);
-  if (category === 'Capacitors' && (positive.length > 0 || (typicalPolar && !nonPolar))) {
-    if (positive.length !== 1 || !['1', '2'].includes(positive[0].id)) {
-      throw new Error('Polarized capacitor positive pad could not be verified from the source symbol');
+  if (category === 'Capacitors') {
+    const detectedPos = detectPolarizedPositivePin(pins, graphics);
+    if ((typicalPolar && !nonPolar) || (detectedPos && !nonPolar && /^(\+|\+ve|pos|positive|anode)$/i.test(pins.find(p => p.id === detectedPos)?.pinName?.trim() || ''))) {
+      if (!detectedPos) {
+        // Polarity could not be unambiguously verified from source symbol: preserve original safely.
+        return job.SchLib;
+      }
+      profile = 'polarized';
+      positivePin = detectedPos;
     }
-    profile = 'polarized';
   }
+
+  const rawStyle = (job.ResistorStyle || 'iec').toLowerCase();
+  const resistorStyle = ['iec', 'ieee', 'lcsc'].includes(rawStyle) ? rawStyle : 'iec';
+  if (resistorStyle === 'lcsc' && !job.StandardModel) return job.SchLib;
+  const passiveSpan = String(job.PassiveSpan || '300') === '400' ? '400' : '300';
+  const passiveValue = (job.DisplayValue || '').trim();
+  const customDesignator = (job.Designator || '').trim();
+  const styleTag = resistorStyle === 'lcsc' ? 'lcsc' : (profile === 'resistor' ? `${resistorStyle}-${passiveSpan}` : `${passiveSpan}`);
 
   if (job.StandardModel) folder = path.join(folder, 'SharedFootprints');
   fs.mkdirSync(folder, { recursive: true });
-  const output = path.join(folder, path.basename(job.SchLib));
-  if (!fs.existsSync(output)) {
-    const args = [path.join(__dirname, 'standardize-passive.cjs'), profile, job.SchLib, job.PcbLib, output];
-    if (profile === 'polarized') args.push(positive[0].id);
-    try {
-      cp.execFileSync(process.execPath, args, {
-        stdio: 'pipe', windowsHide: true, timeout: 10000,
-        env: { ...process.env, LCSC_STANDARD_MODEL: job.StandardModel || '' },
-      });
-    } catch (error) {
-      const stderr = error.stderr?.toString() || '';
-      throw new Error(stderr.match(/^Error: (.+)$/m)?.[1] || error.message);
+  const base = path.basename(job.SchLib, '.SchLib');
+  const output = path.join(folder, `${base}__${styleTag}.SchLib`);
+  if (fs.existsSync(output)) fs.rmSync(output, { force: true });
+  const args = [path.join(__dirname, 'standardize-passive.cjs'), profile, job.SchLib, job.PcbLib, output];
+  if (profile === 'polarized') args.push(positivePin);
+  try {
+    cp.execFileSync(process.execPath, args, {
+      stdio: 'pipe', windowsHide: true, timeout: 10000,
+      env: {
+        ...process.env,
+        LCSC_STANDARD_MODEL: job.StandardModel || '',
+        LCSC_RESISTOR_STYLE: resistorStyle,
+        LCSC_PASSIVE_SPAN: passiveSpan,
+        LCSC_PASSIVE_VALUE: passiveValue,
+        LCSC_CUSTOM_DESIGNATOR: customDesignator,
+      },
+    });
+  } catch (error) {
+    const stderr = error.stderr?.toString() || '';
+    if (!job.StandardModel) {
+      // Non-standard footprint passive (e.g. unusual pin naming): fall back cleanly instead of failing import.
+      log(`WARN standardizing ${job.Code}: ${stderr.match(/^Error: (.+)$/m)?.[1] || error.message}; keeping source symbol`);
+      return job.SchLib;
     }
+    throw new Error(stderr.match(/^Error: (.+)$/m)?.[1] || error.message);
   }
   return output;
 }
@@ -432,6 +566,11 @@ async function update(jobPath, jobName, { verificationRoot, rebuildExisting = fa
   if (!firstBuild && existing.length === 0) throw new Error('Canonical project has no existing library sources');
   const consolidated = existing.length === 2 && consolidatedSources.every(file => existing.includes(file));
   if (!job && (firstBuild || consolidated)) return;
+  if (reimport && !consolidated) {
+    log('AUTO-CONSOLIDATE legacy LCSC.LibPkg before re-importing ' + job.Code);
+    await update(null, 'consolidated library');
+    return update(requestFile, label, options);
+  }
   if (reimport) {
     for (const dir of [path.join(__dirname, 'Generated'), path.join(__dirname, 'Generated', 'SharedFootprints')]) {
       fs.rmSync(path.join(dir, path.basename(job.SchLib)), { force: true });
@@ -459,6 +598,11 @@ async function update(jobPath, jobName, { verificationRoot, rebuildExisting = fa
   const statusFile = path.join(work, 'compile.status');
   const [stagedSch, stagedPcb] = consolidatedSources.map(file => path.join(work, path.basename(file)));
   let schSources = sources.filter(file => /\.schlib$/i.test(file));
+  if (reimport && !consolidated) {
+    log('AUTO-CONSOLIDATE legacy LCSC.LibPkg before re-importing ' + job.Code);
+    await update(null, 'consolidated library');
+    return update(requestFile, label, options);
+  }
   if (reimport) {
     if (previous.size === 1) {
       schSources = [source];
@@ -690,6 +834,7 @@ function parseAltiumFootprint(buf) {
       } else if (shape === 'oval' && Math.abs(w - h) < 0.005) {
         shape = 'ellipse';
       }
+      const rawNum = subs[0].length >= 2 ? subs[0].subarray(1, 1 + subs[0][0]).toString('latin1').trim() : '';
       const pad = {
         shape,
         x: round(x),
@@ -700,6 +845,7 @@ function parseAltiumFootprint(buf) {
         layer,
         hole: round(hole),
         plated,
+        num: rawNum,
       };
       if (radius > 0.005) pad.radius = round(radius);
       if (sub4.length >= 105 && sub4[100] === 2) {
@@ -793,8 +939,8 @@ function parseAltiumFootprint(buf) {
   return { pads, holes, tracks: finalTracks, arcs: finalArcs };
 }
 
-function stepModels(pcbLibrary, footprintName) {
-  const pcb = CFB.read(pcbLibrary, { type: 'file' });
+function stepModels(pcbLibrary, footprintName, linkedDir = null) {
+  const pcb = CFB.read(pcbLibrary, { type: Buffer.isBuffer(pcbLibrary) ? 'buffer' : 'file' });
   const footprint = resolveFootprintBuffer(pcb, footprintName);
   const metadata = CFB.find(pcb, '/Library/Models/Data')?.content;
   if (!metadata?.length) return { models: [], footprint: null };
@@ -818,8 +964,9 @@ function stepModels(pcbLibrary, footprintName) {
         zlib.inflateSync(blob, { maxOutputLength: Math.max(1, remaining) });
     } else {
       const filename = parameter(info, 'NAME');
-      if (!/\.st(?:e)?p$/i.test(filename)) continue;
-      const linked = path.resolve(path.dirname(pcbLibrary), filename);
+      const baseDir = linkedDir || (typeof pcbLibrary === 'string' ? path.dirname(pcbLibrary) : null);
+      if (!baseDir || !/\.st(?:e)?p$/i.test(filename)) continue;
+      const linked = path.resolve(baseDir, filename);
       if (!/^[A-Z]:\\/i.test(linked) || !fs.existsSync(linked) || fs.statSync(linked).size > remaining) continue;
       step = fs.readFileSync(linked);
     }
@@ -845,16 +992,36 @@ function previewModel(code) {
   const { entries } = activeIndex();
   const part = entries[code];
   if (!part) throw new Error('The component is not in the Workbench library.');
-  const { components } = crossReferences(activeLibrary());
+  const { components, container } = crossReferences(activeLibrary());
   const record = components.get(part.name.toUpperCase());
-  const sources = new Set(projectSources(fs.readFileSync(projectFile, 'latin1')).map(file => file.toLowerCase()));
+  if (!record) return null;
+  const projectList = fs.existsSync(projectFile) ? projectSources(fs.readFileSync(projectFile, 'latin1')) : [];
+  const sources = new Set(projectList.map(file => file.toLowerCase()));
+  const sourcesByBase = new Map(projectList.map(file => [path.basename(file).toLowerCase(), file]));
   const models = [];
   let footprint = null;
   for (const [name, filename] of record.modelSources) {
-    const source = path.basename(filename).toLowerCase() === 'lcsc.pcblib' && sources.has(consolidatedSources[1].toLowerCase())
-      ? consolidatedSources[1] : path.resolve(library, filename);
-    if (!sources.has(source.toLowerCase()) || !fs.existsSync(source)) continue;
-    const extracted = stepModels(source, name);
+    let source = null;
+    const base = path.basename(filename).toLowerCase();
+    if (base === 'lcsc.pcblib' && sources.has(consolidatedSources[1].toLowerCase())) {
+      source = consolidatedSources[1];
+    } else {
+      const candidate = path.resolve(library, filename);
+      if (sources.has(candidate.toLowerCase()) && fs.existsSync(candidate)) source = candidate;
+      else if (sourcesByBase.has(base) && fs.existsSync(sourcesByBase.get(base))) source = sourcesByBase.get(base);
+    }
+
+    let extracted = null;
+    const streamPath = record.modelStreams?.get(name);
+    const embedded = streamPath ? CFB.find(container, streamPath)?.content : null;
+    if (embedded?.length >= 2 && (embedded[0] === 0 || embedded[0] === 2)) {
+      const rawBuf = Buffer.isBuffer(embedded) ? embedded : Buffer.from(embedded);
+      const pcbBuf = rawBuf[0] === 2 ? zlib.inflateSync(rawBuf.subarray(1)) : rawBuf.subarray(1);
+      extracted = stepModels(pcbBuf, name, source ? path.dirname(source) : null);
+    } else if (source) {
+      extracted = stepModels(source, name);
+    }
+    if (!extracted) continue;
     models.push(...extracted.models);
     if (!footprint && extracted.footprint) footprint = extracted.footprint;
     if (models.length > 12 || models.reduce((total, model) => total + model.data.length, 0) > MAX_MODEL_BYTES * 1.34) {
@@ -951,16 +1118,25 @@ async function removePart(rawCode) {
   if (!/^C[1-9]\d{2,10}$/.test(code)) throw new Error('Invalid LCSC code.');
   const lock = acquireLock(lockFile);
   try {
-    const intLib = activeLibrary();
-    const prior = fs.readFileSync(intLib);
-    const previous = crossReferences(prior).components;
+    let intLib = activeLibrary();
+    let prior = fs.readFileSync(intLib);
+    let previous = crossReferences(prior).components;
     const { entries } = activeIndex();
     const part = entries[code];
     if (!part) throw new Error(`${code} is not in LCSC.IntLib.`);
     const expected = part.name.toUpperCase();
-    const existing = projectSources(fs.readFileSync(projectFile, 'latin1'));
-    const consolidated = existing.length === 2 && consolidatedSources.every(file => existing.includes(file));
-    if (!consolidated) throw new Error('LCSC.LibPkg must use consolidated source libraries before removing a part.');
+    let existing = projectSources(fs.readFileSync(projectFile, 'latin1'));
+    let consolidated = existing.length === 2 && consolidatedSources.every(file => existing.includes(file));
+    if (!consolidated) {
+      log(`AUTO-CONSOLIDATE legacy LCSC.LibPkg before removing ${code}`);
+      await update(null, 'consolidated library');
+      intLib = activeLibrary();
+      prior = fs.readFileSync(intLib);
+      previous = crossReferences(prior).components;
+      existing = projectSources(fs.readFileSync(projectFile, 'latin1'));
+      consolidated = existing.length === 2 && consolidatedSources.every(file => existing.includes(file));
+      if (!consolidated) throw new Error('Could not consolidate LCSC.LibPkg before removing the part.');
+    }
 
     const builds = path.join(library, '.intlib-builds');
     fs.mkdirSync(builds, { recursive: true });

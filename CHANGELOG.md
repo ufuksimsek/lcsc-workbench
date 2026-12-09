@@ -2,6 +2,23 @@
 
 All notable changes to **LCSC Workbench for Altium Designer** are documented here.
 
+## v0.1.18-beta
+
+### Added
+- **Graphical Windows Setup Wizard (`LCSC-Workbench-v0.1.18-beta-Setup.exe`)**: single-file self-contained WinForms installer with embedded payload, Altium profile selector, library output folder chooser, automatic dependency detection/installation, and upgrade/uninstall support.
+- **Dynamic quick filters across all 697 JLCPCB subcategories**: live attribute discovery, natural physical unit sorting, instant non-blocking facet popups with background pre-warming, and live `Apply (N)` match count preview.
+- **Standardized 2-pin passive schematic symbols**: configurable in Settings (`IEC Rectangle`, `IEEE Zigzag`, or `Original from LCSC / EasyEDA`) with `300 mil` / `400 mil` size options, crisp `LineWidth=1` plates, automatic geometric polarity detection for electrolytic capacitors, and WYSIWYG 2D symbol preview.
+- **Inline editable schematic designator**: displays the default LCSC/EasyEDA designator (`U?`, `IC?`, `R?`, `C?`, `J?`, etc.) with inline preset editing before import.
+- **Altium-style detailed 2D footprint & Measure Tool (`M`)**: dark PCB preview with green courtyard, purple soldermask expansion, colored copper pads + drills + pad pin numbers, yellow silkscreen, magenta 3D body hatch, Pin 1 dot, CAD-aligned adaptive grids (`mm` + `mil`), inline zoom/pan, and a full-size Measure dialog (`M`) with magnetic snapping to pad centers/edges/corners/holes/origin.
+- **Bidirectional Symbol ↔ 2D & 3D Cross-Probing + `Pins (N)` inspector**: hover or click pins/pads in Symbol, 2D Footprint, or 3D PCB (with thick vivid neon 3D frame and X-ray visibility under IC bodies) to cross-probe live across views.
+- **Animated 2D ↔ 3D transitions, instant background 3D preloading & shortcuts**: silent background 3D + STEP WASM preloading with spinner → green checkmark ready indicator on `3D(3)`, smooth spherical camera transitions, 3-level `Comp.(C)` and `PCB(P)` transparency controls, and Altium-style `2` / `3` / `C` / `P` / `M` hotkeys.
+- **UI polish**: side-by-side adaptive product photo & pricing layout, and catalog pagination pinned cleanly under the parts list.
+
+### Fixed
+- **EasyEDA 3D `HTTP 403 Forbidden` errors**: migrated 2D footprint/designator extraction to `/svgs` (zero extra requests while browsing) and 3D model downloads to the official EasyEDA Pro API (`pro.easyeda.com` + `modules.easyeda.com`, with OBJ and STEP fallback).
+- **`LCSC.IntLib` 3D preview (`No 3D model available`)**: reads compiled `.PcbLib` directly from `LCSC.IntLib`'s embedded `/PCBLib/N.pcblib` stream with automatic EasyEDA fallback.
+- **Legacy library removal & duplicate footprints**: auto-consolidates legacy multi-file `LCSC.LibPkg` before remove/re-import and reuses shared PCB footprints in `merge-libraries.cjs` instead of failing with `Duplicate PCB footprint`.
+
 ## v0.1.17-beta
 
 ### Added
