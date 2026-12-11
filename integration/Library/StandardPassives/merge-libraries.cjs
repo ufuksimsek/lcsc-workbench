@@ -317,9 +317,9 @@ function pcbIndex(file) {
   return { header: data.subarray(0, end), entries: names.map(name => [name, aliases.get(fold(name)) || name]) };
 }
 
-function pcbLibrary(files, output, reuseModel) {
+function pcbLibrary(files, output, reuseModel, { replaceExisting = false } = {}) {
   const base = read(files[0]);
-  if (files.length === 1 || (files.length === 2 && reuseModel &&
+  if (files.length === 1 || (files.length === 2 && reuseModel && !replaceExisting &&
       pcbIndex(base).entries.some(([name]) => fold(name) === fold(reuseModel)))) {
     fs.copyFileSync(files[0], output);
     return;
@@ -328,10 +328,20 @@ function pcbLibrary(files, output, reuseModel) {
   const footprints = new Map();
   const models = new Map();
   const toc = [];
+  const hasStepAlignMarker = (cfb, key) => {
+    const data = stream(cfb, key + '/Data');
+    return data.length > 0 && data.toString('latin1').includes('IDENTIFIER=LCSC_STEP_ALIGNED');
+  };
   for (const [fileIndex, filename] of files.entries()) {
     const file = fileIndex === 0 ? base : read(filename);
     const { entries } = pcbIndex(file);
-    const keep = entries.filter(([name]) => !footprints.has(fold(name)));
+    const keep = entries.filter(([name, key]) => {
+      const existing = footprints.get(fold(name));
+      if (!existing) return true;
+      if (fileIndex === 0) return false;
+      if (replaceExisting) return true;
+      return hasStepAlignMarker(file, key) && !hasStepAlignMarker(base, existing[1]);
+    });
     if (!keep.length) continue;
     for (const table of ['Textures', 'ModelsNoEmbed', 'PadViaLibrary']) {
       const header = stream(file, 'Library/' + table + '/Header');
@@ -347,7 +357,8 @@ function pcbLibrary(files, output, reuseModel) {
       }
     }
     for (const [name, key] of keep) {
-      const targetKey = fileIndex === 0 ? key : allocateKey(key, used);
+      const existing = footprints.get(fold(name));
+      const targetKey = existing ? existing[1] : (fileIndex === 0 ? key : allocateKey(key, used));
       footprints.set(fold(name), [name, targetKey]);
       if (fileIndex !== 0) for (const [child, data] of subtree(file, key)) setStream(base, targetKey + '/' + child, data);
     }
@@ -360,10 +371,10 @@ function pcbLibrary(files, output, reuseModel) {
       const blob = stream(file, 'Library/Models/' + index);
       if (!id || !blob.length) throw new Error('Only embedded 3D models can be merged safely');
       const previous = models.get(id);
-      if (previous && (!blob.equals(previous.blob) || !record.equals(previous.record))) {
+      if (previous && !replaceExisting && (!blob.equals(previous.blob) || !record.equals(previous.record))) {
         throw new Error('Conflicting embedded PCB model ' + id);
       }
-      if (!previous) models.set(id, { record, blob });
+      if (!previous || replaceExisting) models.set(id, { record, blob });
     }
   }
   const rows = [...footprints.values()];

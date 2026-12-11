@@ -1,5 +1,6 @@
 const fs = require('node:fs');
 const path = require('node:path');
+const zlib = require('node:zlib');
 const CFB = require('cfb');
 
 const [rawCode, schPath, pcbPath] = process.argv.slice(2);
@@ -210,4 +211,236 @@ if (needsRefFix || needsFontFix || needsDesignatorFix) {
   }
 }
 
-console.log(targetRef);
+function parseAltiumDimMm(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  const num = Number.parseFloat(s);
+  if (!Number.isFinite(num)) return 0;
+  if (s.endsWith('mm')) return num;
+  if (s.endsWith('mil')) return num * 0.0254;
+  return num * 0.0254;
+}
+
+function fmtMil(mm) {
+  const mils = mm / 0.0254;
+  if (Math.abs(mils) < 1e-4) return '0mil';
+  return `${Number(mils.toFixed(4))}mil`;
+}
+
+function rotateZYX(x, y, z, rxDeg, ryDeg, rzDeg) {
+  const rx = rxDeg * Math.PI / 180;
+  const ry = ryDeg * Math.PI / 180;
+  const rz = rzDeg * Math.PI / 180;
+  const cx = Math.cos(rx), sx = Math.sin(rx);
+  const y1 = y * cx - z * sx;
+  const z1 = y * sx + z * cx;
+  const x1 = x;
+  const cy = Math.cos(ry), sy = Math.sin(ry);
+  const x2 = x1 * cy + z1 * sy;
+  const z2 = -x1 * sy + z1 * cy;
+  const y2 = y1;
+  const cz = Math.cos(rz), sz = Math.sin(rz);
+  return [x2 * cz - y2 * sz, x2 * sz + y2 * cz, z2];
+}
+
+function resolveOcctModulePath() {
+  const candidates = [
+    process.env.LCSC_OCCT_PATH || '',
+    path.resolve(__dirname, '..', '..', '..', 'panel', 'preview3d', 'node_modules', 'occt-import-js', 'dist', 'occt-import-js.js'),
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return '';
+}
+
+async function alignPcbStepModels(targetPcbPath) {
+  if (!targetPcbPath || !fs.existsSync(targetPcbPath)) return false;
+  const occtPath = resolveOcctModulePath();
+  if (!occtPath) return false;
+
+  const pcb = CFB.read(targetPcbPath, { type: 'file' });
+  const metaEntry = CFB.find(pcb, '/Library/Models/Data');
+  if (!metaEntry?.content?.length) return false;
+  const metadata = Buffer.from(metaEntry.content);
+  const modelSteps = new Map();
+  for (let off = 0, idx = 0; off + 4 <= metadata.length; idx++) {
+    const len = metadata.readUInt32LE(off);
+    off += 4;
+    if (!len || off + len > metadata.length) break;
+    const info = metadata.subarray(off, off + len).toString('latin1').replace(/\0+$/, '');
+    off += len;
+    const id = info.match(/(?:^|\|)ID=(\{[^|\x00]+\})/i)?.[1];
+    if (!id) continue;
+    const blob = CFB.find(pcb, `/Library/Models/${idx}`)?.content;
+    if (!blob?.length) continue;
+    let step;
+    try {
+      const raw = Buffer.from(blob);
+      step = raw.subarray(0, 13).toString('ascii') === 'ISO-10303-21;'
+        ? raw
+        : zlib.inflateSync(raw, { maxOutputLength: 16 * 1024 * 1024 });
+    } catch {
+      continue;
+    }
+    if (!/^ISO-10303-21;/i.test(step.subarray(0, 25).toString('ascii').trimStart())) continue;
+    modelSteps.set(id.toUpperCase(), step);
+  }
+  if (!modelSteps.size) return false;
+
+  const dataEntries = [];
+  const rootPrefix = pcb.FullPaths[0];
+  pcb.FullPaths.forEach((fullPath, i) => {
+    if (!fullPath || pcb.FileIndex[i].type !== 2) return;
+    const rel = fullPath.slice(rootPrefix.length);
+    const slash = rel.indexOf('/');
+    if (slash <= 0 || rel.slice(slash + 1).toUpperCase() !== 'DATA') return;
+    if (rel.slice(0, slash).toUpperCase() === 'LIBRARY') return;
+    const entry = pcb.FileIndex[i];
+    if (entry.content?.length) dataEntries.push(entry);
+  });
+  if (!dataEntries.length) return false;
+
+  let occt = null;
+  const meshCache = new Map();
+  let modified = false;
+
+  for (const entry of dataEntries) {
+    const buf = Buffer.from(entry.content);
+    if (buf.length < 6) continue;
+    const nameLen = buf.readUInt32LE(0);
+    if (4 + nameLen > buf.length) continue;
+    const chunks = [buf.subarray(0, 4 + nameLen)];
+    let off = 4 + nameLen;
+    let entryChanged = false;
+    let parseOk = true;
+
+    while (off < buf.length) {
+      const recStart = off;
+      const recType = buf[off++];
+      if (recType === 2) {
+        for (let s = 0; s < 6; s++) {
+          if (off + 4 > buf.length) { parseOk = false; break; }
+          const len = buf.readUInt32LE(off);
+          off += 4 + len;
+        }
+        if (!parseOk || off > buf.length) { parseOk = false; break; }
+        chunks.push(buf.subarray(recStart, off));
+      } else if (recType === 5) {
+        for (let s = 0; s < 2; s++) {
+          if (off + 4 > buf.length) { parseOk = false; break; }
+          const len = buf.readUInt32LE(off);
+          off += 4 + len;
+        }
+        if (!parseOk || off > buf.length) { parseOk = false; break; }
+        chunks.push(buf.subarray(recStart, off));
+      } else if (recType === 12) {
+        if (off + 4 > buf.length) { parseOk = false; break; }
+        const recLen = buf.readUInt32LE(off);
+        const recEnd = off + 4 + recLen;
+        if (recEnd > buf.length) { parseOk = false; break; }
+        const rec = buf.subarray(off + 4, recEnd);
+        off = recEnd;
+
+        let replaced = null;
+        if (rec.length > 26) {
+          const strLen = rec.readUInt32LE(18);
+          if (strLen >= 2 && 22 + strLen <= rec.length && rec[22] === 0x7c && rec[22 + strLen - 1] === 0x00) {
+            const paramStr = rec.subarray(22, 22 + strLen - 1).toString('latin1');
+            const bodyFields = paramStr.split('|').filter(Boolean);
+            const modelId = (lookup(bodyFields, 'MODELID') || '').toUpperCase();
+            const modelType = lookup(bodyFields, 'MODEL.MODELTYPE') || '';
+            const ident = lookup(bodyFields, 'IDENTIFIER') || '';
+            const stepBuf = modelType === '1' && ident !== 'LCSC_STEP_ALIGNED' ? modelSteps.get(modelId) : null;
+
+            if (stepBuf) {
+              if (!occt) {
+                const factory = require(occtPath);
+                occt = await factory();
+              }
+              let meshes = meshCache.get(modelId);
+              if (!meshes) {
+                const parsed = occt.ReadStepFile(new Uint8Array(stepBuf), null);
+                meshes = parsed?.meshes || [];
+                meshCache.set(modelId, meshes);
+              }
+              if (meshes.length) {
+                const rx = Number(lookup(bodyFields, 'MODEL.3D.ROTX')) || 0;
+                const ry = Number(lookup(bodyFields, 'MODEL.3D.ROTY')) || 0;
+                const rz = (Number(lookup(bodyFields, 'MODEL.3D.ROTZ')) || 0) +
+                  (Number(lookup(bodyFields, 'MODEL.2D.ROTATION')) || 0);
+                let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+                for (const mesh of meshes) {
+                  const pos = mesh?.attributes?.position?.array;
+                  if (!pos) continue;
+                  for (let p = 0; p + 2 < pos.length; p += 3) {
+                    const [vx, vy] = rotateZYX(pos[p], pos[p + 1], pos[p + 2], rx, ry, rz);
+                    if (vx < minX) minX = vx;
+                    if (vx > maxX) maxX = vx;
+                    if (vy < minY) minY = vy;
+                    if (vy > maxY) maxY = vy;
+                  }
+                }
+                if (Number.isFinite(minX) && Number.isFinite(minY)) {
+                  const rcx = (minX + maxX) / 2;
+                  const rcy = (minY + maxY) / 2;
+                  if (Math.abs(rcx) > 0.05 || Math.abs(rcy) > 0.05) {
+                    const origX = parseAltiumDimMm(lookup(bodyFields, 'MODEL.2D.X'));
+                    const origY = parseAltiumDimMm(lookup(bodyFields, 'MODEL.2D.Y'));
+                    let nextFields = setField(bodyFields, 'MODEL.2D.X', fmtMil(origX - rcx));
+                    nextFields = setField(nextFields, 'MODEL.2D.Y', fmtMil(origY - rcy));
+                    if (!ident) nextFields = setField(nextFields, 'IDENTIFIER', 'LCSC_STEP_ALIGNED');
+                    const nextStrBuf = Buffer.from('|' + nextFields.join('|') + '\0', 'latin1');
+                    const tail = rec.subarray(22 + strLen);
+                    const nextRec = Buffer.concat([rec.subarray(0, 18), uint(nextStrBuf.length), nextStrBuf, tail]);
+                    replaced = Buffer.concat([Buffer.from([12]), uint(nextRec.length), nextRec]);
+                  }
+                }
+              }
+            }
+          }
+        }
+        if (replaced) {
+          chunks.push(replaced);
+          entryChanged = true;
+        } else {
+          chunks.push(buf.subarray(recStart, off));
+        }
+      } else {
+        if (off + 4 > buf.length) { parseOk = false; break; }
+        const len = buf.readUInt32LE(off);
+        off += 4 + len;
+        if (off > buf.length) { parseOk = false; break; }
+        chunks.push(buf.subarray(recStart, off));
+      }
+    }
+
+    if (parseOk && entryChanged) {
+      const nextData = Buffer.concat(chunks);
+      entry.content = nextData;
+      entry.size = nextData.length;
+      modified = true;
+    }
+  }
+
+  if (!modified) return false;
+  const output = CFB.write(pcb, { type: 'buffer' });
+  const temporary = `${targetPcbPath}.tmp-${process.pid}`;
+  fs.writeFileSync(temporary, output, { flag: 'wx' });
+  try {
+    fs.renameSync(temporary, targetPcbPath);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+  return true;
+}
+
+(async () => {
+  if (pcbPath) {
+    try {
+      await alignPcbStepModels(pcbPath);
+    } catch {
+      // Never fail component import if optional 3D alignment cannot parse a STEP file.
+    }
+  }
+  console.log(targetRef);
+})();

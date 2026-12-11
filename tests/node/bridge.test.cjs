@@ -298,3 +298,115 @@ test('schematicLibrary & removeSchematicComponent survive Altium save with aster
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('normalize-export aligns off-center STEP 3D models in PcbLib and is idempotent (Issue #2)', () => {
+  const occtJs = path.resolve(bridgeDir, '..', '..', '..', 'panel', 'preview3d', 'node_modules', 'occt-import-js', 'dist', 'occt-import-js.js');
+  if (!fs.existsSync(occtJs)) return; // Skip cleanly in CI environments without preview3d dev deps
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lcsc-wb-step-'));
+  try {
+    // Minimal valid STEP solid: a 2x2x2 mm box offset to X=[-10..-8], Y=[-1..1], Z=[0..2] (center X=-9, Y=0)
+    const stepText = [
+      'ISO-10303-21;',
+      'HEADER;',
+      "FILE_DESCRIPTION(('box'),'2;1');",
+      "FILE_NAME('box.step','2026-01-01',(''),(''),'','','');",
+      "FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));",
+      'ENDSEC;',
+      'DATA;',
+      '#1=APPLICATION_PROTOCOL_DEFINITION(\'international standard\',\'automotive_design\',2000,#2);',
+      '#2=APPLICATION_CONTEXT(\'core data for automotive mechanical design processes\');',
+      '#3=SHAPE_DEFINITION_REPRESENTATION(#4,#10);',
+      '#4=PRODUCT_DEFINITION_SHAPE(\'\',\'\',#5);',
+      '#5=PRODUCT_DEFINITION(\'design\',\'\',#6,#9);',
+      '#6=PRODUCT_DEFINITION_FORMATION(\'\',\'\',#7);',
+      '#7=PRODUCT(\'box\',\'box\',\'\',(#8));',
+      '#8=PRODUCT_CONTEXT(\'\',#2,\'mechanical\');',
+      '#9=PRODUCT_DEFINITION_CONTEXT(\'part definition\',#2,\'design\');',
+      '#10=ADVANCED_BREP_SHAPE_REPRESENTATION(\'\',(#11,#15),#14);',
+      '#11=AXIS2_PLACEMENT_3D(\'\',#12,#13,#140);',
+      '#12=CARTESIAN_POINT(\'\',(0.,0.,0.));',
+      '#13=DIRECTION(\'\',(0.,0.,1.));',
+      '#140=DIRECTION(\'\',(1.,0.,0.));',
+      '#14=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#141))GLOBAL_UNIT_ASSIGNED_CONTEXT((#142,#143,#144))REPRESENTATION_CONTEXT(\'box\',\'3D\'));',
+      '#141=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-05),#142,\'\',\'\');',
+      '#142=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));',
+      '#143=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));',
+      '#144=(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT());',
+      '#15=MANIFOLD_SOLID_BREP(\'box\',#16);',
+      '#16=CLOSED_SHELL(\'\',(#20,#21,#22,#23,#24,#25));',
+      '#30=CARTESIAN_POINT(\'\',(-10.,-1.,0.));#31=CARTESIAN_POINT(\'\',(-8.,-1.,0.));',
+      '#32=CARTESIAN_POINT(\'\',(-8.,1.,0.));#33=CARTESIAN_POINT(\'\',(-10.,1.,0.));',
+      '#34=CARTESIAN_POINT(\'\',(-10.,-1.,2.));#35=CARTESIAN_POINT(\'\',(-8.,-1.,2.));',
+      '#36=CARTESIAN_POINT(\'\',(-8.,1.,2.));#37=CARTESIAN_POINT(\'\',(-10.,1.,2.));',
+      '#40=VERTEX_POINT(\'\',#30);#41=VERTEX_POINT(\'\',#31);#42=VERTEX_POINT(\'\',#32);#43=VERTEX_POINT(\'\',#33);',
+      '#44=VERTEX_POINT(\'\',#34);#45=VERTEX_POINT(\'\',#35);#46=VERTEX_POINT(\'\',#36);#47=VERTEX_POINT(\'\',#37);',
+      '#50=DIRECTION(\'\',(1.,0.,0.));#51=DIRECTION(\'\',(0.,1.,0.));#52=DIRECTION(\'\',(0.,0.,1.));',
+      '#53=DIRECTION(\'\',(-1.,0.,0.));#54=DIRECTION(\'\',(0.,-1.,0.));#55=DIRECTION(\'\',(0.,0.,-1.));',
+      '#60=VECTOR(\'\',#50,1.);#61=VECTOR(\'\',#51,1.);#62=VECTOR(\'\',#52,1.);',
+      '#70=LINE(\'\',#30,#60);#71=LINE(\'\',#31,#61);#72=LINE(\'\',#33,#60);#73=LINE(\'\',#30,#61);',
+      '#74=LINE(\'\',#34,#60);#75=LINE(\'\',#35,#61);#76=LINE(\'\',#37,#60);#77=LINE(\'\',#34,#61);',
+      '#78=LINE(\'\',#30,#62);#79=LINE(\'\',#31,#62);#80=LINE(\'\',#32,#62);#81=LINE(\'\',#33,#62);',
+      '#90=EDGE_CURVE(\'\',#40,#41,#70,.T.);#91=EDGE_CURVE(\'\',#41,#42,#71,.T.);#92=EDGE_CURVE(\'\',#43,#42,#72,.T.);#93=EDGE_CURVE(\'\',#40,#43,#73,.T.);',
+      '#94=EDGE_CURVE(\'\',#44,#45,#74,.T.);#95=EDGE_CURVE(\'\',#45,#46,#75,.T.);#96=EDGE_CURVE(\'\',#47,#46,#76,.T.);#97=EDGE_CURVE(\'\',#44,#47,#77,.T.);',
+      '#98=EDGE_CURVE(\'\',#40,#44,#78,.T.);#99=EDGE_CURVE(\'\',#41,#45,#79,.T.);#100=EDGE_CURVE(\'\',#42,#46,#80,.T.);#101=EDGE_CURVE(\'\',#43,#47,#81,.T.);',
+      '#110=PLANE(\'\',#120);#120=AXIS2_PLACEMENT_3D(\'\',#30,#55,#50);',
+      '#111=PLANE(\'\',#121);#121=AXIS2_PLACEMENT_3D(\'\',#34,#52,#50);',
+      '#112=PLANE(\'\',#122);#122=AXIS2_PLACEMENT_3D(\'\',#30,#54,#50);',
+      '#113=PLANE(\'\',#123);#123=AXIS2_PLACEMENT_3D(\'\',#32,#51,#50);',
+      '#114=PLANE(\'\',#124);#124=AXIS2_PLACEMENT_3D(\'\',#30,#53,#51);',
+      '#115=PLANE(\'\',#125);#125=AXIS2_PLACEMENT_3D(\'\',#31,#50,#51);',
+      '#20=ADVANCED_FACE(\'\',(#200),#110,.T.);#200=FACE_OUTER_BOUND(\'\',#210,.T.);#210=EDGE_LOOP(\'\',(#220,#221,#222,#223));',
+      '#220=ORIENTED_EDGE(\'\',*,*,#93,.T.);#221=ORIENTED_EDGE(\'\',*,*,#92,.T.);#222=ORIENTED_EDGE(\'\',*,*,#91,.F.);#223=ORIENTED_EDGE(\'\',*,*,#90,.F.);',
+      '#21=ADVANCED_FACE(\'\',(#201),#111,.T.);#201=FACE_OUTER_BOUND(\'\',#211,.T.);#211=EDGE_LOOP(\'\',(#224,#225,#226,#227));',
+      '#224=ORIENTED_EDGE(\'\',*,*,#94,.T.);#225=ORIENTED_EDGE(\'\',*,*,#95,.T.);#226=ORIENTED_EDGE(\'\',*,*,#96,.F.);#227=ORIENTED_EDGE(\'\',*,*,#97,.F.);',
+      '#22=ADVANCED_FACE(\'\',(#202),#112,.T.);#202=FACE_OUTER_BOUND(\'\',#212,.T.);#212=EDGE_LOOP(\'\',(#228,#229,#230,#231));',
+      '#228=ORIENTED_EDGE(\'\',*,*,#90,.T.);#229=ORIENTED_EDGE(\'\',*,*,#99,.T.);#230=ORIENTED_EDGE(\'\',*,*,#94,.F.);#231=ORIENTED_EDGE(\'\',*,*,#98,.F.);',
+      '#23=ADVANCED_FACE(\'\',(#203),#113,.T.);#203=FACE_OUTER_BOUND(\'\',#213,.T.);#213=EDGE_LOOP(\'\',(#232,#233,#234,#235));',
+      '#232=ORIENTED_EDGE(\'\',*,*,#92,.F.);#233=ORIENTED_EDGE(\'\',*,*,#101,.T.);#234=ORIENTED_EDGE(\'\',*,*,#96,.T.);#235=ORIENTED_EDGE(\'\',*,*,#100,.F.);',
+      '#24=ADVANCED_FACE(\'\',(#204),#114,.T.);#204=FACE_OUTER_BOUND(\'\',#214,.T.);#214=EDGE_LOOP(\'\',(#236,#237,#238,#239));',
+      '#236=ORIENTED_EDGE(\'\',*,*,#98,.T.);#237=ORIENTED_EDGE(\'\',*,*,#97,.T.);#238=ORIENTED_EDGE(\'\',*,*,#101,.F.);#239=ORIENTED_EDGE(\'\',*,*,#93,.F.);',
+      '#25=ADVANCED_FACE(\'\',(#205),#115,.T.);#205=FACE_OUTER_BOUND(\'\',#215,.T.);#215=EDGE_LOOP(\'\',(#240,#241,#242,#243));',
+      '#240=ORIENTED_EDGE(\'\',*,*,#91,.T.);#241=ORIENTED_EDGE(\'\',*,*,#100,.T.);#242=ORIENTED_EDGE(\'\',*,*,#95,.F.);#243=ORIENTED_EDGE(\'\',*,*,#99,.F.);',
+      'ENDSEC;',
+      'END-ISO-10303-21;',
+    ].join('\n');
+
+    const sch = path.join(dir, 'C5119613.SchLib');
+    const pcb = path.join(dir, 'C5119613.PcbLib');
+    const fpName = 'IND-TH_TEST';
+    const modelId = '{11111111-2222-3333-4444-555555555555}';
+    writeSyntheticSchLib(sch, { libRef: 'INDTEST', lcscCode: 'C5119613', modelName: fpName });
+
+    // Build synthetic PcbLib with recType=12 ComponentBody (ROTZ=90, MODEL.2D.X=0mil, Y=0mil) + embedded STEP
+    const cfb = CFB.utils.cfb_new();
+    const libData = Buffer.concat([textFrame('|FILENAME=test.PcbLib'), uint(1), pascal(fpName)]);
+    const meta = textFrame(`EMBED=TRUE|ID=${modelId}|ROTX=0.000|ROTY=0.000|ROTZ=90.000|DZ=0|NAME=box.step`);
+    const bodyStr = Buffer.from(
+      `|V7_LAYER=MECHANICAL1|NAME=__LCEDA_BODY__|IDENTIFIER=|MODELID=${modelId}|MODEL.EMBED=TRUE|MODEL.NAME=box.step|MODEL.2D.X=0mil|MODEL.2D.Y=0mil|MODEL.2D.ROTATION=0.000|MODEL.3D.ROTX=0.000|MODEL.3D.ROTY=0.000|MODEL.3D.ROTZ=90.000|MODEL.3D.DZ=0mil|MODEL.MODELTYPE=1|MODEL.MODELSOURCE=Undefined\0`,
+      'latin1'
+    );
+    const bodyRec = Buffer.concat([Buffer.alloc(18), uint(bodyStr.length), bodyStr, uint(0)]);
+    const fpData = Buffer.concat([pascal(fpName), Buffer.from([12]), uint(bodyRec.length), bodyRec]);
+    CFB.utils.cfb_add(cfb, 'Library/Header', uint(1), { unsafe: true });
+    CFB.utils.cfb_add(cfb, 'Library/Data', libData, { unsafe: true });
+    CFB.utils.cfb_add(cfb, 'Library/Models/Header', uint(1), { unsafe: true });
+    CFB.utils.cfb_add(cfb, 'Library/Models/Data', meta, { unsafe: true });
+    CFB.utils.cfb_add(cfb, 'Library/Models/0', Buffer.from(stepText, 'utf8'), { unsafe: true });
+    CFB.utils.cfb_add(cfb, `${fpName}/Data`, fpData, { unsafe: true });
+    CFB.writeFile(cfb, pcb);
+
+    cp.execFileSync(process.execPath, [normalizer, 'C5119613', sch, pcb], { encoding: 'utf8' });
+    const after1 = fs.readFileSync(pcb);
+    const txt1 = Buffer.from(CFB.find(CFB.read(after1, { type: 'buffer' }), `/${fpName}/Data`).content).toString('latin1');
+    // Box center (-9, 0) rotated +90 deg CCW around Z lands at (0, -9) -> compensated by MODEL.2D.Y = +9mm (+354.3307mil)
+    assert.ok(txt1.includes('|MODEL.2D.X=0mil|'), `Expected X=0mil, got: ${txt1}`);
+    assert.match(txt1, /\|MODEL\.2D\.Y=354\.33\d*mil\|/);
+    assert.ok(txt1.includes('|IDENTIFIER=LCSC_STEP_ALIGNED|'));
+
+    // Second run must be strictly idempotent (zero double-shift)
+    cp.execFileSync(process.execPath, [normalizer, 'C5119613', sch, pcb], { encoding: 'utf8' });
+    assert.deepEqual(fs.readFileSync(pcb), after1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

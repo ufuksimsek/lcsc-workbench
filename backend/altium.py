@@ -221,13 +221,28 @@ def clean_designator(value):
     return raw if raw.endswith("?") else raw + "?"
 
 
+def _find_occt_js():
+    candidates = [
+        DEFAULT_FOOTPRINTS.parent / "ui" / "preview3d" / "occt-import-js.js",
+        ROOT.parent / "panel" / "preview3d" / "node_modules" / "occt-import-js" / "dist" / "occt-import-js.js",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return ""
+
+
 def normalize_source(node, worker, code, schematic, footprint=None, designator=""):
     normalizer = worker.parent / "normalize-export.cjs"
     args = [str(node), str(normalizer), code, str(schematic), *([str(footprint)] if footprint else [])]
-    env = {**os.environ, "LCSC_CUSTOM_DESIGNATOR": designator or ""}
+    env = {
+        **os.environ,
+        "LCSC_CUSTOM_DESIGNATOR": designator or "",
+        "LCSC_OCCT_PATH": os.environ.get("LCSC_OCCT_PATH") or _find_occt_js(),
+    }
     check = subprocess.run(
         args, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=15, creationflags=NO_WINDOW, env=env,
+        timeout=30, creationflags=NO_WINDOW, env=env,
     )
     if check.returncode:
         detail = check.stderr.strip().splitlines()

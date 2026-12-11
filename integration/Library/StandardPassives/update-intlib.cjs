@@ -683,9 +683,14 @@ async function update(jobPath, jobName, { verificationRoot, rebuildExisting = fa
       schSources = [stripped, source];
     }
   }
-  const reuseFootprint = source && (job.StandardModel || (reimport ? previous.get(expected)?.models?.[0] : ''));
+  const reuseFootprint = source && (job.StandardModel || '');
   schematicLibrary(schSources, stagedSch);
-  pcbLibrary(sources.filter(file => /\.pcblib$/i.test(file)), stagedPcb, reuseFootprint);
+  pcbLibrary(
+    sources.filter(file => /\.pcblib$/i.test(file)),
+    stagedPcb,
+    reuseFootprint,
+    { replaceExisting: Boolean(reimport && !job?.StandardModel) }
+  );
   stageProject([stagedSch, stagedPcb], stagedProject);
   atomicWrite(controlFile, '\uFEFF[Compile]\r\nProject=' + stagedProject + '\r\nStatus=' + statusFile +
     (consolidated && !verificationRoot ? '\r\nCheckSourceEditors=1' : '') + '\r\n');
