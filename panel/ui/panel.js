@@ -166,7 +166,22 @@ function rpc(action, data = {}, progress) {
     });
 }
 
+let activePcbFolder = "";
+function applyDocumentContext(ctx) {
+    const pcbActive = Boolean(ctx?.pcbActive);
+    const stackupActive = Boolean(ctx?.stackupActive ?? ctx?.pcbActive);
+    activePcbFolder = typeof ctx?.pcbFolder === "string" ? ctx.pcbFolder : "";
+    const rulesBtn = $("open-rules");
+    if (rulesBtn) rulesBtn.hidden = !pcbActive;
+    const stackupBtn = $("open-stackup");
+    if (stackupBtn) stackupBtn.hidden = !stackupActive;
+}
+
 bridge?.addEventListener("message", ({ data }) => {
+    if (data.event === "documentContext") {
+        applyDocumentContext(data);
+        return;
+    }
     if (data.librarySync) {
         setStatus(data.librarySync, data.error === true);
         return;
@@ -210,12 +225,13 @@ async function boot() {
     snapshotEl.title = "Real-time JLCPCB SMT component catalog";
     $("refresh").title = "Refresh live JLCPCB results";
     familyGroups.clear();
+    familyLabels = summary.familyLabels || {};
     for (const [family, subgroup, count] of summary.groups) {
         if (!familyGroups.has(family)) familyGroups.set(family, []);
         if (subgroup) familyGroups.get(family).push([subgroup, count]);
     }
     $("family").replaceChildren(option("", "All categories"));
-    const families = [...familyGroups.keys()].map(key => [key, summary.familyLabels?.[key] || key]);
+    const families = [...familyGroups.keys()].map(key => [key, familyLabels[key] || key]);
     for (const [key, label] of families.sort((a, b) => a[1].localeCompare(b[1], "en"))) {
         $("family").append(option(key, label));
     }
@@ -224,6 +240,7 @@ async function boot() {
     loadRecommendations();
     renderChips();
     if (summary.libraryError) setStatus(summary.libraryError);
+    rpc("documentContext").then(applyDocumentContext).catch(() => {});
     await search();
 }
 
@@ -239,14 +256,56 @@ function subgroups(previous = "") {
     dropdown.hidden = available.length === 0;
 }
 
+let familyLabels = {};
+const libGroups = new Map();
+
+function renderLibrarySubgroups(previous = "") {
+    const fam = $("lib-family").value;
+    const entry = libGroups.get(fam);
+    const available = entry ? entry.subs : [];
+    const dropdown = $("lib-subgroup");
+    const totalInFam = entry ? entry.total : 0;
+    dropdown.replaceChildren(option("", totalInFam ? `All subcategories (${format.format(totalInFam)})` : "All subcategories"));
+    for (const [label, count] of [...available].sort((a, b) => a[0].localeCompare(b[0], "en"))) {
+        dropdown.append(option(label, `${label} (${format.format(count)})`));
+    }
+    dropdown.value = available.some(([value]) => value === previous) ? previous : "";
+    dropdown.hidden = !fam || available.length <= 1;
+}
+
+function renderLibraryCategories(categories) {
+    if (!Array.isArray(categories)) return;
+    const prevFam = $("lib-family").value;
+    const prevSub = $("lib-subgroup").value;
+    libGroups.clear();
+    let totalAll = 0;
+    for (const [family, subgroup, count] of categories) {
+        const n = Number(count) || 0;
+        totalAll += n;
+        if (!libGroups.has(family)) libGroups.set(family, { total: 0, subs: [] });
+        const bucket = libGroups.get(family);
+        bucket.total += n;
+        if (subgroup) bucket.subs.push([subgroup, n]);
+    }
+    const famSelect = $("lib-family");
+    famSelect.replaceChildren(option("", totalAll ? `All categories (${format.format(totalAll)})` : "All categories"));
+    const families = [...libGroups.entries()].map(([key, info]) => [key, familyLabels[key] || key, info.total]);
+    for (const [key, label, count] of families.sort((a, b) => a[1].localeCompare(b[1], "en"))) {
+        famSelect.append(option(key, `${label} (${format.format(count)})`));
+    }
+    famSelect.value = libGroups.has(prevFam) ? prevFam : "";
+    renderLibrarySubgroups(prevSub);
+}
+
 function filters(forFacet = false) {
-    const [sort, dir] = $("sort").value.split(":");
+    const sortSource = onlyInstalled ? $("lib-sort") : $("sort");
+    const [sort, dir] = sortSource.value.split(":");
     const hideCatalogFilters = onlyInstalled || onlyFavorites;
     return {
         query: $("query").value.trim(), onlyInstalled, onlyFavorites,
         favoriteCodes: onlyFavorites ? [...favorites] : undefined,
-        family: hideCatalogFilters ? "" : $("family").value,
-        subgroup: hideCatalogFilters ? "" : $("subgroup").value,
+        family: onlyInstalled ? $("lib-family").value : (hideCatalogFilters ? "" : $("family").value),
+        subgroup: onlyInstalled ? $("lib-subgroup").value : (hideCatalogFilters ? "" : $("subgroup").value),
         selected: hideCatalogFilters ? {} : forFacet ? edit : (criteria.selected || {}),
         basicOnly: !hideCatalogFilters && $("basic-only").checked,
         inStockOnly: $("in-stock-only").checked,
@@ -307,6 +366,14 @@ async function search(target = 0, focusCode = "") {
         page = found.page;
         total = found.total;
         rows = found.rows;
+        if (onlyInstalled && Array.isArray(found.categories)) {
+            const hadFam = $("lib-family").value;
+            renderLibraryCategories(found.categories);
+            if (hadFam && !$("lib-family").value) {
+                await search(0);
+                return;
+            }
+        }
         active = null;
         positionDetail();
         closeCad();
@@ -2429,8 +2496,16 @@ function switchMode(mode) {
     $("favorites").setAttribute("aria-pressed", String(mode === "favorites"));
     $("installed").setAttribute("aria-pressed", String(mode === "installed"));
     $("catalog-filters").hidden = mode !== "catalog";
+    $("library-filters").hidden = mode !== "installed";
     search();
 }
+
+$("lib-family").onchange = () => {
+    renderLibrarySubgroups("");
+    search(0);
+};
+$("lib-subgroup").onchange = () => search(0);
+$("lib-sort").onchange = () => search(0);
 
 $("catalog").onclick = () => switchMode("catalog");
 $("favorites").onclick = () => switchMode("favorites");
@@ -2507,6 +2582,867 @@ $("open-library-project").onclick = async () => {
         setStatus(error.message, true);
     } finally {
         button.disabled = working;
+    }
+};
+
+const rulesDialog = $("rules-dialog");
+const rulesLayers = $("rules-layers");
+const rulesPrecision = $("rules-precision");
+const rulesOuterCopper = $("rules-outer-copper");
+const rulesInnerCopper = $("rules-inner-copper");
+const rulesInnerCopperWrap = $("rules-inner-copper-wrap");
+const rulesMaskColor = $("rules-mask-color");
+const rulesEdgeType = $("rules-edge-type");
+let rulesState = null;
+let rulesOverrides = {};
+let rulesExportFolder = "";
+let rulesLoadSeq = 0;
+let rulesBusy = false;
+let rulesSyncTimer = null;
+
+const RULES_SCHEMA = {
+    electrical: [
+        { section: "Clearance Constraints (Different Nets)" },
+        { key: "outerClearanceMm", label: "Outer Layer Clearance (Base)", type: "number", step: 0.01, min: 0.05, max: 5 },
+        { key: "innerClearanceMm", label: "Inner Layer Clearance (4L+)", type: "number", step: 0.01, min: 0.05, max: 5, multiOnly: true },
+        { key: "smdPadClearanceMm", label: "SMD Pad to SMD Pad", type: "number", step: 0.01, min: 0.05, max: 5 },
+        { key: "thPadClearanceMm", label: "TH Pad to Copper / Track", type: "number", step: 0.01, min: 0.05, max: 5 },
+        { key: "viaClearanceMm", label: "Via to Copper / Track", type: "number", step: 0.01, min: 0.05, max: 5 },
+        { key: "copperClearanceMm", label: "Polygon / Copper Pour Clearance", type: "number", step: 0.01, min: 0.05, max: 5 },
+        { key: "holeClearanceMm", label: "Drill Hole to Copper (NPTH/Via Hole)", type: "number", step: 0.01, min: 0.05, max: 5 },
+        { section: "Electrical Flags" },
+        { key: "ignorePadToPadInFootprint", label: "Ignore Pad-to-Pad clearances within a footprint", type: "bool" },
+        { key: "allowShortCircuit", label: "Allow Short-Circuit (not recommended)", type: "bool" },
+    ],
+    routing: [
+        { section: "Track Width (Signal)" },
+        { key: "outerMinWidthMm", label: "Outer Layer Min Width", type: "number", step: 0.01, min: 0.05, max: 25 },
+        { key: "outerPrefWidthMm", label: "Outer Layer Preferred Width", type: "number", step: 0.01, min: 0.05, max: 25 },
+        { key: "outerMaxWidthMm", label: "Max Track Width", type: "number", step: 0.5, min: 0.1, max: 100 },
+        { key: "innerMinWidthMm", label: "Inner Layer Min Width (4L+)", type: "number", step: 0.01, min: 0.05, max: 25, multiOnly: true },
+        { key: "innerPrefWidthMm", label: "Inner Layer Preferred Width (4L+)", type: "number", step: 0.01, min: 0.05, max: 25, multiOnly: true },
+        { section: "Power Net Class Width — InNetClass('Power')" },
+        { key: "includePowerWidthRule", label: "Include dedicated Width_Power rule", type: "bool" },
+        { key: "powerMinWidthMm", label: "Power Min Width", type: "number", step: 0.05, min: 0.1, max: 25, dependsOn: "includePowerWidthRule" },
+        { key: "powerPrefWidthMm", label: "Power Preferred Width", type: "number", step: 0.05, min: 0.1, max: 25, dependsOn: "includePowerWidthRule" },
+        { key: "powerMaxWidthMm", label: "Power Max Width", type: "number", step: 0.5, min: 0.2, max: 100, dependsOn: "includePowerWidthRule" },
+        { section: "Routing Via Style" },
+        { key: "minViaHoleMm", label: "Min Via Hole Size", type: "number", step: 0.05, min: 0.1, max: 6 },
+        { key: "minViaDiaMm", label: "Min Via Diameter", type: "number", step: 0.05, min: 0.2, max: 10 },
+        { key: "prefViaHoleMm", label: "Preferred Via Hole Size", type: "number", step: 0.05, min: 0.1, max: 6 },
+        { key: "prefViaDiaMm", label: "Preferred Via Diameter", type: "number", step: 0.05, min: 0.2, max: 10 },
+        { section: "Differential Pairs & Routing Style" },
+        { key: "diffMinGapMm", label: "Diff Pair Min Gap", type: "number", step: 0.01, min: 0.05, max: 5 },
+        { key: "diffPrefGapMm", label: "Diff Pair Preferred Gap", type: "number", step: 0.01, min: 0.05, max: 5 },
+        { key: "diffMaxGapMm", label: "Diff Pair Max Gap", type: "number", step: 0.05, min: 0.05, max: 10 },
+        { key: "cornerStyle", label: "Routing Corner Style", type: "select", options: ["45-Degree", "90-Degree", "Rounded"] },
+        { key: "topology", label: "Routing Topology", type: "select", options: ["Shortest", "Horizontal", "Vertical", "DaisyChainSimple", "DaisyChainMidDriven", "Starburst"] },
+        { key: "includeFanoutRules", label: "Include Fanout Control rules (BGA / LCC / SOIC / Small / Default)", type: "bool" },
+    ],
+    plane: [
+        { section: "Power Plane & Polygon Connect" },
+        { key: "planeClearanceViaMm", label: "Power Plane Clearance (Via)", type: "number", step: 0.05, min: 0.05, max: 5 },
+        { key: "planeClearancePthMm", label: "Power Plane Clearance (PTH Pad)", type: "number", step: 0.05, min: 0.05, max: 5 },
+        { key: "padConnectStyle", label: "Pad Connect Style", type: "select", options: ["Relief", "Direct"] },
+        { key: "reliefWidthMm", label: "Thermal Relief Conductor Width", type: "number", step: 0.01, min: 0.05, max: 5 },
+        { key: "reliefAirgapMm", label: "Thermal Relief Air Gap", type: "number", step: 0.01, min: 0.05, max: 5 },
+        { key: "reliefEntries", label: "Thermal Relief Entries", type: "select", options: ["4", "2"] },
+        { key: "reliefAngle", label: "Polygon Relief Angle", type: "select", options: ["90 Angle", "45 Angle"] },
+        { key: "directConnectVias", label: "Direct Connect for Vias (Plane & Polygon)", type: "bool" },
+        { key: "includePowerPadDirect", label: "Include Direct Connect rules for InPadClass('PowerPads')", type: "bool" },
+        { section: "Solder Mask & Paste Mask" },
+        { key: "maskExpansionMm", label: "Solder Mask Expansion (0 = LDI 1:1)", type: "number", step: 0.01, min: 0, max: 0.5 },
+        { key: "pasteExpansionMm", label: "Paste Mask Expansion", type: "number", step: 0.01, min: -0.25, max: 0.25 },
+        { key: "maskSliverMm", label: "Min Solder Mask Sliver (Bridge)", type: "number", step: 0.01, min: 0, max: 1 },
+    ],
+    mfg: [
+        { section: "Drilling & Annular Ring" },
+        { key: "minHoleMm", label: "Min Drill Hole Size", type: "number", step: 0.05, min: 0.1, max: 6 },
+        { key: "maxHoleMm", label: "Max Drill Hole Size", type: "number", step: 0.1, min: 0.5, max: 20 },
+        { key: "viaAnnularRingMm", label: "Min Annular Ring — Via (IsVia)", type: "number", step: 0.005, min: 0.03, max: 2 },
+        { key: "pthAnnularRingMm", label: "Min Annular Ring — PTH Pad", type: "number", step: 0.01, min: 0.05, max: 2 },
+        { key: "viaHoleToHoleMm", label: "Hole-to-Hole Clearance — Via", type: "number", step: 0.05, min: 0.1, max: 5 },
+        { key: "padHoleToHoleMm", label: "Hole-to-Hole Clearance — Pad", type: "number", step: 0.05, min: 0.1, max: 5 },
+        { section: "Silkscreen & Board Outline" },
+        { key: "silkToMaskMm", label: "Silkscreen to Solder Mask / Pad", type: "number", step: 0.01, min: 0, max: 2 },
+        { key: "silkToSilkMm", label: "Silkscreen to Silkscreen", type: "number", step: 0.01, min: 0, max: 2 },
+        { key: "boardOutlineMm", label: "Board Outline Clearance", type: "number", step: 0.05, min: 0.1, max: 5 },
+        { section: "Placement & Testpoint" },
+        { key: "componentClearanceMm", label: "Component Clearance", type: "number", step: 0.05, min: 0, max: 5 },
+        { key: "maxHeightMm", label: "Max Component Height", type: "number", step: 1, min: 1, max: 200 },
+        { key: "includeTestpointRules", label: "Include Fabrication & Assembly Testpoint rules", type: "bool" },
+        { key: "testpointMinSizeMm", label: "Testpoint Min Pad Size", type: "number", step: 0.1, min: 0.3, max: 5, dependsOn: "includeTestpointRules" },
+        { key: "testpointPrefSizeMm", label: "Testpoint Preferred Pad Size", type: "number", step: 0.1, min: 0.4, max: 5, dependsOn: "includeTestpointRules" },
+    ],
+};
+
+function fmtMilInline(mm) {
+    const num = Number(mm);
+    if (!Number.isFinite(num)) return "";
+    return `mm (${(num / 0.0254).toFixed(2)} mil)`;
+}
+
+async function callRules(rulesAction, payload = {}) {
+    try {
+        return await rpc("rules", { rulesAction, ...payload });
+    } catch (error) {
+        if (/Unknown panel action/i.test(error?.message || "")) {
+            return await rpc("settings", { rulesAction, ...payload });
+        }
+        throw error;
+    }
+}
+
+function rulesStatus(text, isError = false) {
+    const el = $("rules-status");
+    el.textContent = text;
+    el.hidden = !text;
+    el.classList.toggle("error", isError);
+}
+
+function currentRulesOptions() {
+    return {
+        layers: Number(rulesLayers.value),
+        precision: rulesPrecision.value,
+        outerCopper: rulesOuterCopper.value,
+        innerCopper: rulesInnerCopper.value,
+        maskColor: rulesMaskColor.value,
+        edgeType: rulesEdgeType.value,
+    };
+}
+
+function syncRulesControlVisibility() {
+    const layers = Number(rulesLayers.value);
+    rulesInnerCopperWrap.hidden = layers < 4;
+    for (const opt of rulesOuterCopper.options) {
+        const oz = opt.value;
+        const allowed = oz === "1" || (oz === "2" && layers >= 2) || (layers === 2);
+        opt.hidden = !allowed;
+        opt.disabled = !allowed;
+    }
+    if (rulesOuterCopper.selectedOptions[0]?.disabled) rulesOuterCopper.value = "1";
+    const finePitchOpt = rulesPrecision.querySelector('option[value="precision"]');
+    if (finePitchOpt) {
+        finePitchOpt.disabled = layers === 1;
+        if (layers === 1 && rulesPrecision.value === "precision") rulesPrecision.value = "standard";
+    }
+}
+
+function renderClearanceMatrix(vals) {
+    const cols = ["Track", "SMD Pad", "TH Pad", "Via", "Copper", "Text", "Hole"];
+    const base = Number(vals.outerClearanceMm) || 0.1;
+    const smd = Math.max(base, Number(vals.smdPadClearanceMm) || base);
+    const th = Math.max(base, Number(vals.thPadClearanceMm) || base);
+    const via = Math.max(base, Number(vals.viaClearanceMm) || base);
+    const cop = Math.max(base, Number(vals.copperClearanceMm) || base);
+    const hole = Math.max(base, Number(vals.holeClearanceMm) || base);
+
+    function cellVal(r, c) {
+        if (r === 6 || c === 6) return hole;
+        let v = base;
+        if (r === 1 && c === 1) v = Math.max(v, smd);
+        if (r === 2 || c === 2) v = Math.max(v, th);
+        if (r === 3 || c === 3) v = Math.max(v, via);
+        if (r === 4 || c === 4) v = Math.max(v, cop);
+        return v;
+    }
+
+    const table = document.createElement("table");
+    table.className = "rules-matrix";
+    const thead = document.createElement("thead");
+    const htr = document.createElement("tr");
+    htr.appendChild(document.createElement("th"));
+    for (const col of cols.slice(0, 6)) {
+        const thEl = document.createElement("th");
+        thEl.textContent = col;
+        htr.appendChild(thEl);
+    }
+    thead.appendChild(htr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    for (let r = 0; r < cols.length; r++) {
+        const tr = document.createElement("tr");
+        const rh = document.createElement("th");
+        rh.className = "row-head";
+        rh.textContent = cols[r];
+        tr.appendChild(rh);
+        for (let c = 0; c < 6; c++) {
+            const td = document.createElement("td");
+            if (r < 6 && c > r) {
+                td.className = "empty";
+            } else {
+                const v = cellVal(r, c);
+                td.textContent = Number(v.toFixed(3)).toString();
+                if (v > base + 1e-6) td.className = "hi";
+            }
+            tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    $("rules-clearance-matrix").replaceChildren(table);
+}
+
+function updateRulesLiveHighlights() {
+    if (!rulesState) return;
+    const vals = { ...rulesState.values, ...rulesOverrides };
+    const defaults = rulesState.defaults || {};
+    const limits = rulesState.limits || {};
+    const layers = Number(rulesLayers.value);
+    let warnCount = 0;
+    for (const input of $("rules-editor").querySelectorAll("[data-rule-key]")) {
+        const key = input.dataset.ruleKey;
+        if (input.type === "number") {
+            const v = Number(input.value);
+            const unitEl = input.nextElementSibling;
+            if (unitEl) unitEl.textContent = fmtMilInline(v);
+            const hardMin = limits[key];
+            const isWarn = Number.isFinite(hardMin) && Number.isFinite(v) && v + 1e-6 < hardMin;
+            const isEdited = Number.isFinite(v) && Math.abs(v - Number(defaults[key])) > 1e-6;
+            input.classList.toggle("is-warn", isWarn);
+            input.classList.toggle("is-edited", !isWarn && isEdited);
+            input.title = isWarn ? `Below JLCPCB minimum (${hardMin} mm)` : (Number.isFinite(hardMin) ? `JLCPCB min: ${hardMin} mm` : "");
+            if (isWarn) warnCount++;
+        }
+        const dep = input.dataset.dependsOn;
+        if (dep) input.disabled = !vals[dep];
+    }
+    if (Number(vals.minViaDiaMm) - Number(vals.minViaHoleMm) + 1e-6 < 0.10) warnCount++;
+    const badge = $("rules-warn-badge");
+    if (warnCount > 0) {
+        badge.textContent = `⚠ ${warnCount} below JLCPCB min`;
+        badge.hidden = false;
+    } else {
+        badge.hidden = true;
+    }
+    $("rules-reset").disabled = Object.keys(rulesOverrides).length === 0;
+    renderClearanceMatrix(vals);
+}
+
+function scheduleRulesBackendSync() {
+    clearTimeout(rulesSyncTimer);
+    rulesSyncTimer = setTimeout(() => refreshRulesPreview(false), 180);
+}
+
+function renderRulesEditor(data, rebuildFields = true) {
+    rulesState = data;
+    $("rules-filename").textContent = data.filename || "JLCPCB.RUL";
+    $("rules-count").textContent = `${data.ruleCount || 0} Altium rules`;
+    const layers = Number(rulesLayers.value);
+    const vals = data.values || {};
+    const limits = data.limits || {};
+
+    if (rebuildFields) {
+        for (const [tabName, items] of Object.entries(RULES_SCHEMA)) {
+            const host = $(`rules-fields-${tabName}`);
+            const frag = document.createDocumentFragment();
+            for (const item of items) {
+                if (item.multiOnly && layers < 4) continue;
+                if (item.section) {
+                    const heading = document.createElement("div");
+                    heading.className = "rules-section-title";
+                    heading.textContent = item.section;
+                    frag.appendChild(heading);
+                    continue;
+                }
+                if (item.type === "bool") {
+                    const row = document.createElement("label");
+                    row.className = "rules-check-row";
+                    const cb = document.createElement("input");
+                    cb.type = "checkbox";
+                    cb.dataset.ruleKey = item.key;
+                    cb.checked = Boolean(vals[item.key]);
+                    cb.addEventListener("change", () => {
+                        rulesOverrides[item.key] = cb.checked;
+                        updateRulesLiveHighlights();
+                        scheduleRulesBackendSync();
+                    });
+                    const txt = document.createElement("span");
+                    txt.textContent = item.label;
+                    row.append(cb, txt);
+                    frag.appendChild(row);
+                    continue;
+                }
+                const row = document.createElement("div");
+                row.className = "rules-field-row";
+                const labelWrap = document.createElement("div");
+                labelWrap.className = "rules-field-label";
+                const nameSpan = document.createElement("span");
+                nameSpan.textContent = item.label;
+                labelWrap.appendChild(nameSpan);
+                if (Number.isFinite(limits[item.key])) {
+                    const minHint = document.createElement("small");
+                    minHint.className = "rules-field-min";
+                    minHint.textContent = `min ${limits[item.key]} mm`;
+                    labelWrap.appendChild(minHint);
+                }
+
+                const ctrl = document.createElement("div");
+                ctrl.className = "rules-field-control";
+                if (item.type === "select") {
+                    const sel = document.createElement("select");
+                    sel.className = "rules-select-input";
+                    sel.dataset.ruleKey = item.key;
+                    sel.setAttribute("aria-label", item.label);
+                    for (const optVal of item.options) {
+                        const o = document.createElement("option");
+                        o.value = optVal;
+                        o.textContent = optVal;
+                        sel.appendChild(o);
+                    }
+                    sel.value = String(vals[item.key] ?? item.options[0]);
+                    sel.addEventListener("change", () => {
+                        rulesOverrides[item.key] = sel.value;
+                        updateRulesLiveHighlights();
+                        scheduleRulesBackendSync();
+                    });
+                    ctrl.appendChild(sel);
+                } else {
+                    const inp = document.createElement("input");
+                    inp.type = "number";
+                    inp.className = "rules-num-input";
+                    inp.dataset.ruleKey = item.key;
+                    if (item.dependsOn) inp.dataset.dependsOn = item.dependsOn;
+                    inp.step = String(item.step);
+                    inp.min = String(item.min);
+                    inp.max = String(item.max);
+                    inp.value = String(vals[item.key] ?? "");
+                    inp.setAttribute("aria-label", item.label);
+                    inp.addEventListener("input", () => {
+                        const num = Number(inp.value);
+                        if (Number.isFinite(num)) {
+                            rulesOverrides[item.key] = num;
+                            updateRulesLiveHighlights();
+                            scheduleRulesBackendSync();
+                        }
+                    });
+                    const unit = document.createElement("span");
+                    unit.className = "rules-unit";
+                    unit.textContent = fmtMilInline(vals[item.key]);
+                    ctrl.append(inp, unit);
+                }
+                row.append(labelWrap, ctrl);
+                frag.appendChild(row);
+            }
+            host.replaceChildren(frag);
+        }
+    }
+
+    updateRulesLiveHighlights();
+
+    const notesEl = $("rules-notes");
+    notesEl.replaceChildren();
+    if (Array.isArray(data.notes) && data.notes.length) {
+        for (const note of data.notes) {
+            const li = document.createElement("li");
+            li.textContent = note;
+            notesEl.appendChild(li);
+        }
+        notesEl.hidden = false;
+    } else {
+        notesEl.hidden = true;
+    }
+}
+
+async function refreshRulesPreview(rebuildFields = true) {
+    syncRulesControlVisibility();
+    const seq = ++rulesLoadSeq;
+    try {
+        const data = await callRules("preview", {
+            options: currentRulesOptions(),
+            overrides: rulesOverrides,
+        });
+        if (seq !== rulesLoadSeq) return;
+        renderRulesEditor(data, rebuildFields);
+        if (!rulesExportFolder && data.defaultFolder) rulesExportFolder = data.defaultFolder;
+    } catch (error) {
+        if (seq === rulesLoadSeq) rulesStatus(error.message, true);
+    }
+}
+
+for (const tabBtn of document.querySelectorAll(".rules-tab")) {
+    tabBtn.addEventListener("click", () => {
+        const target = tabBtn.dataset.tab;
+        for (const btn of document.querySelectorAll(".rules-tab")) {
+            btn.setAttribute("aria-selected", String(btn.dataset.tab === target));
+        }
+        for (const pane of document.querySelectorAll(".rules-pane")) {
+            pane.hidden = pane.dataset.pane !== target;
+        }
+    });
+}
+
+$("open-rules").onclick = async () => {
+    if (working || rulesDialog.open) return;
+    rulesStatus("");
+    $("rules-open-folder").hidden = !rulesExportFolder;
+    rulesDialog.showModal();
+    await refreshRulesPreview(true);
+};
+$("close-rules").onclick = () => rulesDialog.close();
+$("rules-reset").onclick = async () => {
+    rulesOverrides = {};
+    rulesStatus("");
+    await refreshRulesPreview(true);
+};
+for (const control of [rulesLayers, rulesPrecision, rulesOuterCopper, rulesInnerCopper, rulesMaskColor, rulesEdgeType]) {
+    control.addEventListener("change", () => {
+        rulesOverrides = {};
+        rulesStatus("");
+        refreshRulesPreview(true);
+    });
+}
+$("rules-open-folder").onclick = async () => {
+    if (!rulesExportFolder) return;
+    try {
+        await rpc("openFolder", { path: rulesExportFolder });
+    } catch (error) {
+        rulesStatus(error.message, true);
+    }
+};
+$("rules-apply").onclick = async () => {
+    if (rulesBusy) return;
+    rulesBusy = true;
+    $("rules-apply").disabled = $("rules-export").disabled = $("rules-export-pack").disabled = true;
+    try {
+        rulesStatus("Applying JLCPCB rules to active PCB…");
+        const resolved = await callRules("preview", {
+            options: currentRulesOptions(),
+            overrides: rulesOverrides,
+        });
+        renderRulesEditor(resolved, false);
+        const replaceAll = $("rules-replace-all").checked;
+        const applied = await rpc("applyPcbRules", {
+            options: resolved.options,
+            values: resolved.values,
+            replaceAll,
+        });
+        const remNote = applied.removedCount > 0 ? ` · replaced ${applied.removedCount}` : "";
+        rulesStatus(`Applied ${applied.appliedCount} rules to ${applied.boardName}${remNote} (Ctrl+Z to undo).`);
+        setStatus(`Applied ${applied.appliedCount} JLCPCB rules to ${applied.boardName}`);
+    } catch (error) {
+        rulesStatus(error.message, true);
+    } finally {
+        rulesBusy = false;
+        $("rules-apply").disabled = $("rules-export").disabled = $("rules-export-pack").disabled = false;
+    }
+};
+$("rules-export").onclick = async () => {
+    if (rulesBusy) return;
+    rulesBusy = true;
+    $("rules-apply").disabled = $("rules-export").disabled = $("rules-export-pack").disabled = true;
+    try {
+        const fileName = rulesState?.filename || "JLCPCB.RUL";
+        const defaultDir = activePcbFolder || rulesExportFolder || "";
+        let targetPath = null;
+        try {
+            targetPath = await rpc("saveFile", { directory: defaultDir, fileName });
+        } catch (error) {
+            if (/Unknown panel action/i.test(error?.message || "")) {
+                const folder = await rpc("chooseFolder", { path: defaultDir });
+                if (folder) targetPath = folder.replace(/[\\/]+$/, "") + "\\" + fileName;
+            } else {
+                throw error;
+            }
+        }
+        if (!targetPath) return;
+        rulesStatus("Generating .RUL file…");
+        const exported = await callRules("export", {
+            path: targetPath,
+            options: currentRulesOptions(),
+            overrides: rulesOverrides,
+        });
+        rulesExportFolder = exported.folder || rulesExportFolder;
+        $("rules-open-folder").hidden = !rulesExportFolder;
+        rulesStatus(`Saved ${exported.filename} (${exported.ruleCount} rules) to ${exported.folder}`);
+        setStatus(`Exported ${exported.filename}`);
+    } catch (error) {
+        rulesStatus(error.message, true);
+    } finally {
+        rulesBusy = false;
+        $("rules-apply").disabled = $("rules-export").disabled = $("rules-export-pack").disabled = false;
+    }
+};
+$("rules-export-pack").onclick = async () => {
+    if (rulesBusy) return;
+    rulesBusy = true;
+    $("rules-apply").disabled = $("rules-export").disabled = $("rules-export-pack").disabled = true;
+    try {
+        const folder = await rpc("chooseFolder", { path: activePcbFolder || rulesExportFolder || "" });
+        if (!folder) return;
+        rulesStatus("Generating preset pack…");
+        const exported = await callRules("exportPack", { path: folder });
+        rulesExportFolder = exported.folder || folder;
+        $("rules-open-folder").hidden = !rulesExportFolder;
+        rulesStatus(`Saved ${exported.count} JLCPCB .RUL preset files to ${rulesExportFolder}`);
+        setStatus(`Exported ${exported.count} JLCPCB .RUL presets`);
+    } catch (error) {
+        rulesStatus(error.message, true);
+    } finally {
+        rulesBusy = false;
+        $("rules-apply").disabled = $("rules-export").disabled = $("rules-export-pack").disabled = false;
+    }
+};
+
+const stackupDialog = $("stackup-dialog");
+const stackupLayers = $("stackup-layers");
+const stackupThickness = $("stackup-thickness");
+const stackupOuterCopper = $("stackup-outer-copper");
+const stackupInnerCopper = $("stackup-inner-copper");
+const stackupInnerCopperWrap = $("stackup-inner-copper-wrap");
+const stackupTemplate = $("stackup-template");
+let stackupState = null;
+let stackupBoardInfo = null;
+let stackupPendingConfirm = null;
+let stackupLayerRoles = {};
+let stackupExportFolder = "";
+let stackupLoadSeq = 0;
+let stackupBusy = false;
+
+async function callStackup(stackupAction, payload = {}) {
+    try {
+        return await rpc("stackup", { stackupAction, ...payload });
+    } catch (error) {
+        if (/Unknown panel action/i.test(error?.message || "")) {
+            return await rpc("settings", { stackupAction, ...payload });
+        }
+        throw error;
+    }
+}
+
+function stackupStatus(text, isError = false) {
+    const el = $("stackup-status");
+    el.textContent = text;
+    el.hidden = !text;
+    el.classList.toggle("error", isError);
+}
+
+function currentStackupOptions(keepTemplate = false) {
+    return {
+        layers: Number(stackupLayers.value),
+        boardThickness: Number(stackupThickness.value) || 1.6,
+        outerCopper: stackupOuterCopper.value,
+        innerCopper: stackupInnerCopper.value,
+        templateCode: keepTemplate ? stackupTemplate.value : "",
+    };
+}
+
+function syncStackupControlVisibility() {
+    const layers = Number(stackupLayers.value);
+    stackupInnerCopperWrap.hidden = layers < 4;
+    const outer2 = stackupOuterCopper.querySelector('option[value="2"]');
+    if (outer2) {
+        outer2.disabled = layers >= 8;
+        if (layers >= 8 && stackupOuterCopper.value === "2") stackupOuterCopper.value = "1";
+    }
+    const inner2 = stackupInnerCopper.querySelector('option[value="2"]');
+    if (inner2) {
+        inner2.disabled = layers >= 8;
+        if (layers >= 8 && stackupInnerCopper.value === "2") stackupInnerCopper.value = "1";
+    }
+}
+
+function renderStackupPreview(data) {
+    stackupState = data;
+    const cfg = data.options || {};
+    // Sync thickness dropdown choices
+    const tChoices = data.thicknessChoices || [1.6];
+    stackupThickness.replaceChildren();
+    for (const t of tChoices) {
+        const opt = document.createElement("option");
+        opt.value = String(t);
+        opt.textContent = `${t} mm`;
+        stackupThickness.appendChild(opt);
+    }
+    stackupThickness.value = String(cfg.boardThickness ?? tChoices[0]);
+
+    // Sync JLCPCB template dropdown
+    stackupTemplate.replaceChildren();
+    for (const tmpl of data.templates || []) {
+        const opt = document.createElement("option");
+        opt.value = tmpl.code;
+        const tags = [];
+        if (tmpl.default) tags.push("Default");
+        tags.push(tmpl.fee > 0 ? `+$${tmpl.fee}` : "Free");
+        opt.textContent = `${tmpl.code} (${tags.join(" · ")})`;
+        stackupTemplate.appendChild(opt);
+    }
+    if (data.selected?.code) stackupTemplate.value = data.selected.code;
+
+    $("stackup-filename").textContent = data.filename || "JLCPCB.stackup";
+    const src = data.selected?.source;
+    const badge = $("stackup-source-badge");
+    badge.textContent = src === "live" ? "Live JLCPCB" : (src === "standard" ? "Standard FR-4" : "Offline fallback");
+    const tot = Number(data.totalThicknessMm) || 0;
+    $("stackup-total").textContent = `Total: ${tot.toFixed(3)} mm (${(tot / 0.0254).toFixed(1)} mil)`;
+
+    // Build visual stackup table
+    const table = document.createElement("table");
+    table.className = "stackup-table";
+    const thead = document.createElement("thead");
+    const htr = document.createElement("tr");
+    for (const [label, cls] of [["Layer", ""], ["Type", ""], ["Material", ""], ["Thickness", "num"], ["Dk (εr)", "num"]]) {
+        const th = document.createElement("th");
+        th.textContent = label;
+        if (cls) th.className = cls;
+        htr.appendChild(th);
+    }
+    thead.appendChild(htr);
+    table.appendChild(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const layer of data.layers || []) {
+        const tr = document.createElement("tr");
+        if (layer.category === "copper") tr.className = "stackup-row-copper";
+        else if (layer.category === "solder") tr.className = "stackup-row-solder";
+
+        const tdName = document.createElement("td");
+        tdName.className = "stackup-layer-name";
+        const swatch = document.createElement("span");
+        const swKind = layer.category === "copper"
+            ? (layer.role === "INTERNAL_PLANE" ? "plane" : "signal")
+            : layer.category;
+        swatch.className = `stackup-swatch ${swKind}`;
+        tdName.append(swatch, document.createTextNode(layer.name));
+
+        const tdType = document.createElement("td");
+        if (layer.editableRole) {
+            const sel = document.createElement("select");
+            sel.className = "stackup-role-select";
+            sel.setAttribute("aria-label", `${layer.name} type`);
+            for (const [val, lbl] of [["SIGNAL", "Signal"], ["INTERNAL_PLANE", "Plane"]]) {
+                const o = document.createElement("option");
+                o.value = val;
+                o.textContent = lbl;
+                sel.appendChild(o);
+            }
+            sel.value = layer.role;
+            sel.addEventListener("change", () => {
+                stackupLayerRoles[layer.name] = sel.value;
+                swatch.className = `stackup-swatch ${sel.value === "INTERNAL_PLANE" ? "plane" : "signal"}`;
+            });
+            tdType.appendChild(sel);
+        } else {
+            const roleMap = {
+                SOLDER_MASK: "Solder Mask",
+                SIGNAL: "Signal",
+                INTERNAL_PLANE: "Plane",
+                PREPREG: "Prepreg",
+                CORE: "Core",
+            };
+            tdType.textContent = roleMap[layer.role] || layer.role;
+        }
+
+        const tdMat = document.createElement("td");
+        tdMat.textContent = layer.material || "";
+
+        const tdThick = document.createElement("td");
+        tdThick.className = "num";
+        const tMm = Number(layer.thicknessMm) || 0;
+        tdThick.textContent = `${tMm.toFixed(4).replace(/0+$/, "").replace(/\.$/, "")} mm (${(tMm / 0.0254).toFixed(2)} mil)`;
+
+        const tdDk = document.createElement("td");
+        tdDk.className = "num";
+        tdDk.textContent = layer.dk != null ? String(layer.dk) : "—";
+
+        tr.append(tdName, tdType, tdMat, tdThick, tdDk);
+        tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    $("stackup-table-wrap").replaceChildren(table);
+}
+
+function updateStackupDowngradeNotice(confirmPayload = null) {
+    const box = $("stackup-downgrade-warn");
+    const textEl = $("stackup-downgrade-text");
+    const bar = $("stackup-confirm-bar");
+    const boardBadge = $("stackup-board-badge");
+    const curL = Number(stackupBoardInfo?.currentLayers || 0);
+    const targetL = Number(stackupLayers.value || 0);
+    if (stackupBoardInfo?.available && curL > 0) {
+        boardBadge.textContent = `Board: ${curL}L`;
+        boardBadge.title = `${stackupBoardInfo.boardName} currently has ${curL} copper layers`;
+        boardBadge.hidden = false;
+    } else {
+        boardBadge.hidden = true;
+    }
+
+    if (confirmPayload) {
+        stackupPendingConfirm = confirmPayload;
+        textEl.textContent = `⚠ ${confirmPayload.message}`;
+        bar.hidden = false;
+        box.hidden = false;
+        return;
+    }
+    stackupPendingConfirm = null;
+    bar.hidden = true;
+    if (curL > 0 && targetL > 0 && targetL < curL) {
+        textEl.textContent = `⚠ Warning: ${stackupBoardInfo.boardName} currently has ${curL} copper layers, while this stackup has ${targetL} layers. Applying it will remove inner layers and may delete routing/planes on those layers.`;
+        box.hidden = false;
+    } else {
+        box.hidden = true;
+    }
+}
+
+async function refreshStackupBoardInfo() {
+    try {
+        stackupBoardInfo = await rpc("pcbStackupInfo");
+    } catch {
+        stackupBoardInfo = null;
+    }
+    updateStackupDowngradeNotice(null);
+}
+
+async function refreshStackupPreview(keepTemplate = false) {
+    syncStackupControlVisibility();
+    updateStackupDowngradeNotice(null);
+    const seq = ++stackupLoadSeq;
+    stackupStatus("Loading JLCPCB stackups…");
+    try {
+        const data = await callStackup("preview", {
+            options: currentStackupOptions(keepTemplate),
+            layerRoles: stackupLayerRoles,
+        });
+        if (seq !== stackupLoadSeq) return;
+        renderStackupPreview(data);
+        updateStackupDowngradeNotice(null);
+        if (!stackupExportFolder && data.defaultFolder) stackupExportFolder = data.defaultFolder;
+        stackupStatus("");
+    } catch (error) {
+        if (seq === stackupLoadSeq) stackupStatus(error.message, true);
+    }
+}
+
+async function runStackupApply(confirmed = false) {
+    if (stackupBusy) return;
+    stackupBusy = true;
+    $("stackup-apply").disabled = $("stackup-export").disabled = $("stackup-export-pack").disabled = true;
+    $("stackup-confirm-apply").disabled = $("stackup-confirm-cancel").disabled = true;
+    try {
+        stackupStatus("Applying JLCPCB stackup to active PCB…");
+        const generated = await callStackup("generateText", {
+            options: currentStackupOptions(true),
+            layerRoles: stackupLayerRoles,
+        });
+        const res = await rpc("applyPcbStackup", {
+            stackupText: generated.stackupText,
+            targetLayers: generated.layers,
+            layerSpecs: generated.layerSpecs || [],
+            confirmed,
+        });
+        if (res.needsConfirm) {
+            stackupBoardInfo = {
+                available: true,
+                boardName: res.boardName,
+                currentLayers: res.currentLayers,
+            };
+            updateStackupDowngradeNotice(res);
+            stackupStatus("Confirmation required before reducing layer count.", true);
+            return;
+        }
+        await refreshStackupBoardInfo();
+        stackupStatus(res.message || `Applied ${generated.code} to ${res.boardName}.`);
+        setStatus(`Applied ${generated.code} (L1–L${generated.layers}) to ${res.boardName}`);
+    } catch (error) {
+        stackupStatus(error.message, true);
+    } finally {
+        stackupBusy = false;
+        $("stackup-apply").disabled = $("stackup-export").disabled = $("stackup-export-pack").disabled = false;
+        $("stackup-confirm-apply").disabled = $("stackup-confirm-cancel").disabled = false;
+    }
+}
+
+$("open-stackup").onclick = async () => {
+    if (working || stackupDialog.open) return;
+    stackupStatus("");
+    $("stackup-open-folder").hidden = !(activePcbFolder || stackupExportFolder);
+    stackupDialog.showModal();
+    await Promise.all([refreshStackupBoardInfo(), refreshStackupPreview(true)]);
+};
+$("close-stackup").onclick = () => stackupDialog.close();
+$("stackup-apply").onclick = () => runStackupApply(false);
+$("stackup-confirm-apply").onclick = () => runStackupApply(true);
+$("stackup-confirm-cancel").onclick = () => {
+    updateStackupDowngradeNotice(null);
+    stackupStatus("Stackup apply cancelled.");
+};
+for (const ctrl of [stackupLayers, stackupThickness, stackupOuterCopper, stackupInnerCopper]) {
+    ctrl.addEventListener("change", () => {
+        if (ctrl === stackupLayers) stackupLayerRoles = {};
+        refreshStackupPreview(false);
+    });
+}
+stackupTemplate.addEventListener("change", () => refreshStackupPreview(true));
+$("stackup-open-folder").onclick = async () => {
+    const dir = stackupExportFolder || activePcbFolder;
+    if (!dir) return;
+    try {
+        await rpc("openFolder", { path: dir });
+    } catch (error) {
+        stackupStatus(error.message, true);
+    }
+};
+$("stackup-export").onclick = async () => {
+    if (stackupBusy) return;
+    stackupBusy = true;
+    $("stackup-export").disabled = $("stackup-export-pack").disabled = true;
+    try {
+        const fileName = stackupState?.filename || "JLCPCB.stackup";
+        const defaultDir = activePcbFolder || stackupExportFolder || "";
+        let targetPath = null;
+        try {
+            targetPath = await rpc("saveFile", {
+                directory: defaultDir,
+                fileName,
+                title: "Save Altium Layer Stackup (.stackup)",
+                filter: "Altium Layer Stackup (*.stackup)|*.stackup|All files (*.*)|*.*",
+                defaultExt: "stackup",
+            });
+        } catch (error) {
+            if (/Unknown panel action/i.test(error?.message || "")) {
+                const folder = await rpc("chooseFolder", { path: defaultDir });
+                if (folder) targetPath = folder.replace(/[\\/]+$/, "") + "\\" + fileName;
+            } else {
+                throw error;
+            }
+        }
+        if (!targetPath) return;
+        stackupStatus("Generating .stackup file…");
+        const exported = await callStackup("export", {
+            path: targetPath,
+            options: currentStackupOptions(true),
+            layerRoles: stackupLayerRoles,
+        });
+        stackupExportFolder = exported.folder || stackupExportFolder;
+        $("stackup-open-folder").hidden = !stackupExportFolder;
+        stackupStatus(`Saved ${exported.filename} (L1–L${exported.layerCount}, ${exported.totalThicknessMm} mm) to ${exported.folder}`);
+        setStatus(`Exported ${exported.filename}`);
+    } catch (error) {
+        stackupStatus(error.message, true);
+    } finally {
+        stackupBusy = false;
+        $("stackup-export").disabled = $("stackup-export-pack").disabled = false;
+    }
+};
+$("stackup-export-pack").onclick = async () => {
+    if (stackupBusy) return;
+    stackupBusy = true;
+    $("stackup-export").disabled = $("stackup-export-pack").disabled = true;
+    try {
+        const folder = await rpc("chooseFolder", { path: activePcbFolder || stackupExportFolder || "" });
+        if (!folder) return;
+        stackupStatus("Generating standard JLCPCB .stackup pack…");
+        const exported = await callStackup("exportPack", { path: folder });
+        stackupExportFolder = exported.folder || folder;
+        $("stackup-open-folder").hidden = !stackupExportFolder;
+        stackupStatus(`Saved ${exported.count} JLCPCB .stackup files to ${stackupExportFolder}`);
+        setStatus(`Exported ${exported.count} JLCPCB .stackup presets`);
+    } catch (error) {
+        stackupStatus(error.message, true);
+    } finally {
+        stackupBusy = false;
+        $("stackup-export").disabled = $("stackup-export-pack").disabled = false;
     }
 };
 
@@ -2646,12 +3582,12 @@ $("refresh").onclick = async () => {
 };
 wide.addEventListener("change", positionDetail);
 document.addEventListener("keydown", event => {
-    if (event.ctrlKey && event.key.toLowerCase() === "f" && !dialog.open && !settingsDialog.open) {
+    if (event.ctrlKey && event.key.toLowerCase() === "f" && !dialog.open && !settingsDialog.open && !rulesDialog.open && !stackupDialog.open) {
         event.preventDefault();
         $("query").focus();
         return;
     }
-    if (event.ctrlKey || event.altKey || event.metaKey || dialog.open || settingsDialog.open || cadZoom.open) return;
+    if (event.ctrlKey || event.altKey || event.metaKey || dialog.open || settingsDialog.open || rulesDialog.open || stackupDialog.open || cadZoom.open) return;
     const tag = event.target?.tagName;
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target?.isContentEditable) return;
     if (!active || cadPanel.hidden) return;

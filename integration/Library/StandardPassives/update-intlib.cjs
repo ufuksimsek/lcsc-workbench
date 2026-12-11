@@ -3,7 +3,7 @@ const path = require('node:path');
 const cp = require('node:child_process');
 const zlib = require('node:zlib');
 const CFB = require('cfb');
-const { schematicLibrary, pcbLibrary, removeSchematicComponent } = require('./merge-libraries.cjs');
+const { schematicLibrary, pcbLibrary, removeSchematicComponent, extractSingleFootprint } = require('./merge-libraries.cjs');
 
 const root = path.resolve(__dirname, '..', '..');
 const library = path.join(root, 'Library');
@@ -513,10 +513,81 @@ function retarget(folder) {
   ], { windowsHide: true, timeout: 15000 });
 }
 
+function readDesignatorFromSchLib(schSource, symbolName) {
+  const sch = CFB.read(schSource, { type: Buffer.isBuffer(schSource) ? 'buffer' : 'file' });
+  const target = String(symbolName || '').toUpperCase();
+  const data = sch.FileIndex.find(item => {
+    if (item.name !== 'Data' || !item.content?.length) return false;
+    if (!target) return true;
+    const buf = Buffer.from(item.content);
+    const firstLen = buf.readUInt32LE(0) & 0xffffff;
+    const first = buf.subarray(4, 4 + firstLen).toString('latin1');
+    return first.match(/\|LIBREFERENCE=([^|\x00]+)/i)?.[1]?.toUpperCase() === target;
+  })?.content;
+  if (!data) return '';
+  const buf = Buffer.from(data);
+  for (let at = 0; at + 4 <= buf.length;) {
+    const sz = buf.readUInt32LE(at);
+    const len = sz & 0xffffff;
+    const end = at + 4 + len;
+    if (end > buf.length || len === 0) break;
+    if ((sz >>> 24) === 0) {
+      const rec = buf.subarray(at + 4, end).toString('latin1');
+      if (/\|RECORD=34\|/i.test(rec)) {
+        const text = rec.match(/\|TEXT=([^|\x00]+)/i)?.[1]?.trim();
+        if (text) return text;
+      }
+    }
+    at = end;
+  }
+  return '';
+}
+
+function readSymbolDesignator(intLibContainer, symbolStream, symbolName) {
+  try {
+    const schLibPath = consolidatedSources[0];
+    if (fs.existsSync(schLibPath)) {
+      const found = readDesignatorFromSchLib(schLibPath, symbolName);
+      if (found) return found;
+    }
+  } catch {}
+  try {
+    const entry = symbolStream ? CFB.find(intLibContainer, symbolStream) : null;
+    if (!entry?.content?.length) return '';
+    let raw = Buffer.from(entry.content);
+    if (raw.length > 2 && raw[0] === 0x02 && raw[1] === 0x78) {
+      raw = require('zlib').inflateSync(raw.subarray(1));
+    }
+    return readDesignatorFromSchLib(raw, symbolName);
+  } catch {}
+  return '';
+}
+
+function prepareFastFootprintLib(symbolName, libraryFile = null) {
+  try {
+    const intLibPath = libraryFile || activeLibrary();
+    const pcbLibPath = consolidatedSources[1];
+    if (!fs.existsSync(intLibPath) || !fs.existsSync(pcbLibPath)) return { footprint: '', fastPcbLib: '', designator: '' };
+    const { components, container } = crossReferences(intLibPath);
+    const rec = components.get(String(symbolName || '').toUpperCase());
+    const footprint = rec?.models?.[0] || '';
+    const designator = rec ? readSymbolDesignator(container, rec.symbolStream, rec.name) : '';
+    if (!footprint) return { footprint: '', fastPcbLib: '', designator };
+    const outPath = path.join(queue, 'last-place.PcbLib');
+    extractSingleFootprint(pcbLibPath, footprint, outPath);
+    return { footprint, fastPcbLib: outPath, designator };
+  } catch {
+    return { footprint: '', fastPcbLib: '', designator: '' };
+  }
+}
+
 async function applyRegistration(status, file, { retire = '', count = -1, symbol = '', reload = false, place = false } = {}) {
   fs.rmSync(status, { force: true });
+  const fast = place && symbol ? prepareFastFootprintLib(symbol, file) : { footprint: '', fastPcbLib: '', designator: '' };
   atomicWrite(controlFile, '\uFEFF[Publish]\r\nStatus=' + status + '\r\nLibrary=' + file +
     '\r\nRetire=' + retire + '\r\nCount=' + count + '\r\nSymbol=' + symbol +
+    '\r\nFootprint=' + fast.footprint + '\r\nFastPcbLib=' + fast.fastPcbLib +
+    '\r\nDesignator=' + fast.designator +
     '\r\nReload=' + Number(reload) + '\r\nPlace=' + Number(place) + '\r\n');
   return await requestAltium('ApplyWorkbenchLibrary', status, 20);
 }
@@ -1205,8 +1276,9 @@ async function place(code) {
   const lockPath = path.join(queue, 'place.lock');
   const lock = acquireLock(lockPath);
   const status = path.join(queue, `place-${process.pid}.status`);
+  const fast = prepareFastFootprintLib(part.name, file);
   try {
-    atomicWrite(control, `\uFEFF[Place]\r\nLibrary=${file}\r\nSymbol=${part.name}\r\nStatus=${status}\r\n`);
+    atomicWrite(control, `\uFEFF[Place]\r\nLibrary=${file}\r\nSymbol=${part.name}\r\nFootprint=${fast.footprint}\r\nFastPcbLib=${fast.fastPcbLib}\r\nDesignator=${fast.designator}\r\nStatus=${status}\r\n`);
     await deployRequest('PlaceWorkbenchPart');
     let interactive = 0;
     const deadline = Date.now() + 12_000;

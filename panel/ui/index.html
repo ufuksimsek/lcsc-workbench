@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src data: https://assets.lcsc.com https://assets.szlcsc.com https://wmsc.lcsc.com; connect-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; object-src 'none'; base-uri 'none'">
   <title>LCSC Workbench</title>
-  <link rel="stylesheet" href="panel.css?v=pcb-27">
-  <script src="panel.js?v=pcb-27" defer></script>
+  <link rel="stylesheet" href="panel.css?v=pcb-35">
+  <script src="panel.js?v=pcb-35" defer></script>
 </head>
 <body>
   <header class="mast">
@@ -16,13 +16,15 @@
       <button id="installed" aria-pressed="false">LCSC.IntLib</button>
     </nav>
     <button id="open-library-project" type="button">Edit Library</button>
+    <button id="open-rules" type="button" aria-haspopup="dialog" title="Generate JLCPCB Altium Design Rules (.RUL)" hidden>PCB Rules</button>
+    <button id="open-stackup" type="button" aria-haspopup="dialog" title="Generate JLCPCB Altium Layer Stackup (.stackup)" hidden>Stackup</button>
     <button id="open-settings" type="button" aria-haspopup="dialog">Settings</button>
     <button id="refresh" class="icon" type="button" title="Refresh live JLCPCB results" aria-label="Refresh live JLCPCB results">↻</button>
   </header>
   <div class="tools">
     <label class="search">
       <span class="search-icon" aria-hidden="true"></span>
-      <input id="query" type="search" placeholder="Search code, MPN, description, or specifications" aria-label="Search parts and specifications" maxlength="250" autocomplete="off">
+      <input id="query" type="search" placeholder="Search code, MPN, or specs (* wildcards: STM32*, *ZGT6, *10k*)" aria-label="Search parts and specifications" maxlength="250" autocomplete="off">
     </label>
     <section id="catalog-filters" aria-label="Catalog filters">
       <div class="category">
@@ -37,10 +39,25 @@
         <select id="sort" aria-label="Sort results">
           <option value="stock:desc">Stock ↓</option><option value="unit_price:asc">Price ↑</option>
           <option value="unit_price:desc">Price ↓</option><option value="stock:asc">Stock ↑</option>
+          <option value="mpn:asc">Part Code A→Z</option><option value="mpn:desc">Part Code Z→A</option>
         </select>
       </div>
       <div id="recommended-filters" class="quick-filters" role="group" aria-label="Recommended category filters" hidden></div>
       <div id="chips" class="chips" hidden></div>
+    </section>
+    <section id="library-filters" class="library-filters" aria-label="Library filters" hidden>
+      <div class="category">
+        <select id="lib-family" aria-label="Library category"><option value="">All categories</option></select>
+        <select id="lib-subgroup" aria-label="Library subcategory" hidden><option value="">All subcategories</option></select>
+      </div>
+      <select id="lib-sort" aria-label="Sort library parts">
+        <option value="mpn:asc">Part Code A→Z</option>
+        <option value="mpn:desc">Part Code Z→A</option>
+        <option value="stock:desc">Stock ↓</option>
+        <option value="unit_price:asc">Price ↑</option>
+        <option value="unit_price:desc">Price ↓</option>
+        <option value="stock:asc">Stock ↑</option>
+      </select>
     </section>
   </div>
   <main id="workspace" aria-label="Catalog">
@@ -122,6 +139,177 @@
       <div id="facet-options" class="facet-options"></div>
       <div class="actions"><button id="facet-prev" class="icon" aria-label="Previous filter page">‹</button><span id="facet-page" role="status"></span><button id="facet-next" class="icon" aria-label="Next filter page">›</button></div>
       <div class="dialog-actions"><button id="clear-filter">Clear</button><button id="apply-filter" class="primary">Apply</button></div>
+    </section>
+  </dialog>
+  <dialog id="rules-dialog" aria-labelledby="rules-title">
+    <section class="dialog-content rules-content">
+      <header>
+        <strong id="rules-title">JLCPCB Design Rules (.RUL)</strong>
+        <button id="close-rules" class="icon" type="button" aria-label="Close">×</button>
+      </header>
+      <div class="rules-grid">
+        <label>
+          <span>Layer count</span>
+          <select id="rules-layers" aria-label="Layer count">
+            <option value="1">1 Layer (FR-4)</option>
+            <option value="2">2 Layers (FR-4)</option>
+            <option value="4" selected>4 Layers (FR-4)</option>
+            <option value="6">6+ Layers (6–32L)</option>
+          </select>
+        </label>
+        <label>
+          <span>Design profile</span>
+          <select id="rules-precision" aria-label="Design profile">
+            <option value="recommended" selected>Recommended (No Extra Fee)</option>
+            <option value="standard">Standard Min (No Extra Fee)</option>
+            <option value="precision">Fine-Pitch / 0.15 mm Via (Extra Fee)</option>
+          </select>
+        </label>
+        <label>
+          <span>Outer copper</span>
+          <select id="rules-outer-copper" aria-label="Outer copper weight">
+            <option value="1" selected>1 oz (35 µm)</option>
+            <option value="2">2 oz (70 µm)</option>
+            <option value="2.5">2.5 oz (2-layer)</option>
+            <option value="3.5">3.5 oz (2-layer)</option>
+            <option value="4.5">4.5 oz (2-layer)</option>
+          </select>
+        </label>
+        <label id="rules-inner-copper-wrap">
+          <span>Inner copper</span>
+          <select id="rules-inner-copper" aria-label="Inner copper weight">
+            <option value="0.5" selected>0.5 oz (Default)</option>
+            <option value="1">1 oz</option>
+            <option value="2">2 oz</option>
+          </select>
+        </label>
+        <label>
+          <span>Solder mask color</span>
+          <select id="rules-mask-color" aria-label="Solder mask color">
+            <option value="green" selected>Green / Red / Blue / Yellow / Purple</option>
+            <option value="black_white">Black / White (wider bridge)</option>
+          </select>
+        </label>
+        <label>
+          <span>Board edge / depaneling</span>
+          <select id="rules-edge-type" aria-label="Board edge type">
+            <option value="routed" selected>CNC Routed / Mouse-Bites (0.20 mm)</option>
+            <option value="vcut">V-Cut Panel (0.40 mm)</option>
+          </select>
+        </label>
+      </div>
+      <div class="rules-meta-bar">
+        <strong id="rules-filename">JLCPCB_4L_1oz_Recommended.RUL</strong>
+        <span id="rules-warn-badge" class="rules-warn-badge" hidden></span>
+        <span id="rules-count"></span>
+        <button id="rules-reset" type="button" class="rules-reset-btn" title="Reset all edited rule parameters back to JLCPCB preset defaults" disabled>Reset</button>
+      </div>
+      <div class="rules-tabs" role="tablist" aria-label="Altium rule categories">
+        <button type="button" class="rules-tab" role="tab" data-tab="electrical" aria-selected="true">Electrical</button>
+        <button type="button" class="rules-tab" role="tab" data-tab="routing" aria-selected="false">Routing &amp; Vias</button>
+        <button type="button" class="rules-tab" role="tab" data-tab="plane" aria-selected="false">Plane &amp; Mask</button>
+        <button type="button" class="rules-tab" role="tab" data-tab="mfg" aria-selected="false">Manufacturing</button>
+      </div>
+      <div id="rules-editor" class="rules-editor">
+        <div class="rules-pane" data-pane="electrical">
+          <div id="rules-fields-electrical" class="rules-fields"></div>
+          <div class="rules-matrix-wrap">
+            <div class="rules-section-title">Clearance Matrix Preview (mm)</div>
+            <div id="rules-clearance-matrix"></div>
+          </div>
+        </div>
+        <div class="rules-pane" data-pane="routing" hidden>
+          <div id="rules-fields-routing" class="rules-fields"></div>
+        </div>
+        <div class="rules-pane" data-pane="plane" hidden>
+          <div id="rules-fields-plane" class="rules-fields"></div>
+        </div>
+        <div class="rules-pane" data-pane="mfg" hidden>
+          <div id="rules-fields-mfg" class="rules-fields"></div>
+        </div>
+      </div>
+      <ul id="rules-notes" class="rules-notes" hidden></ul>
+      <label class="rules-check-row rules-replace-opt">
+        <input id="rules-replace-all" type="checkbox">
+        <span>Replace all existing board rules (unchecked: only update JLCPCB_* rules)</span>
+      </label>
+      <p id="rules-status" role="status" hidden></p>
+      <div class="dialog-actions rules-actions">
+        <button id="rules-open-folder" type="button" hidden>Open Folder</button>
+        <button id="rules-export-pack" type="button" title="Export all 9 standard JLCPCB .RUL presets into a folder">Export Presets</button>
+        <button id="rules-export" type="button" title="Save rules as a .RUL file for manual import">Export .RUL</button>
+        <button id="rules-apply" type="button" class="primary" title="Apply these rules directly to the active .PcbDoc (supports Ctrl+Z undo)">Apply to Active PCB</button>
+      </div>
+    </section>
+  </dialog>
+  <dialog id="stackup-dialog" aria-labelledby="stackup-title">
+    <section class="dialog-content stackup-content">
+      <header>
+        <strong id="stackup-title">JLCPCB Layer Stackup (.stackup)</strong>
+        <button id="close-stackup" class="icon" type="button" aria-label="Close">×</button>
+      </header>
+      <div class="stackup-grid">
+        <label>
+          <span>Layers</span>
+          <select id="stackup-layers" aria-label="Layer count">
+            <option value="2">2 Layers (L1–L2)</option>
+            <option value="4" selected>4 Layers (L1–L4)</option>
+            <option value="6">6 Layers (L1–L6)</option>
+            <option value="8">8 Layers (L1–L8)</option>
+            <option value="10">10 Layers (L1–L10)</option>
+            <option value="12">12 Layers (L1–L12)</option>
+            <option value="14">14 Layers (L1–L14)</option>
+            <option value="16">16 Layers (L1–L16)</option>
+          </select>
+        </label>
+        <label>
+          <span>Board thickness</span>
+          <select id="stackup-thickness" aria-label="Board thickness">
+            <option value="1.6" selected>1.6 mm</option>
+          </select>
+        </label>
+        <label>
+          <span>Outer copper</span>
+          <select id="stackup-outer-copper" aria-label="Outer copper weight">
+            <option value="1" selected>1 oz (35 µm)</option>
+            <option value="2">2 oz (70 µm)</option>
+          </select>
+        </label>
+        <label id="stackup-inner-copper-wrap">
+          <span>Inner copper</span>
+          <select id="stackup-inner-copper" aria-label="Inner copper weight">
+            <option value="0.5" selected>0.5 oz (15.2 µm)</option>
+            <option value="1">1 oz (35 µm)</option>
+            <option value="2">2 oz (70 µm)</option>
+          </select>
+        </label>
+        <label class="stackup-span-full">
+          <span>JLCPCB Stackup Code</span>
+          <select id="stackup-template" aria-label="JLCPCB Stackup Code"></select>
+        </label>
+      </div>
+      <div class="rules-meta-bar">
+        <strong id="stackup-filename">JLC04161H-7628_1p6mm_L1-L4.stackup</strong>
+        <span id="stackup-board-badge" class="stackup-board-badge" hidden></span>
+        <span id="stackup-source-badge" class="stackup-badge"></span>
+        <span id="stackup-total"></span>
+      </div>
+      <div id="stackup-table-wrap" class="stackup-table-wrap"></div>
+      <div id="stackup-downgrade-warn" class="stackup-downgrade-warn" hidden>
+        <p id="stackup-downgrade-text"></p>
+        <div id="stackup-confirm-bar" class="stackup-confirm-bar" hidden>
+          <button id="stackup-confirm-cancel" type="button">Cancel</button>
+          <button id="stackup-confirm-apply" type="button" class="danger">Yes, Reduce Layers &amp; Apply</button>
+        </div>
+      </div>
+      <p class="settings-hint">Copper layers are named <strong>L1, L2, L3…</strong> — Apply directly to the active PCB or export a <code>.stackup</code> file.</p>
+      <p id="stackup-status" role="status" hidden></p>
+      <div class="dialog-actions rules-actions">
+        <button id="stackup-open-folder" type="button" hidden>Open Folder</button>
+        <button id="stackup-export-pack" type="button" title="Export standard JLCPCB 2L–8L .stackup pack into a folder">Export Pack</button>
+        <button id="stackup-export" type="button" title="Save as a .stackup file for manual import">Export .stackup</button>
+        <button id="stackup-apply" type="button" class="primary" title="Apply this stackup directly to the active .PcbDoc">Apply to Active PCB</button>
+      </div>
     </section>
   </dialog>
   <dialog id="settings" aria-labelledby="settings-title">

@@ -8,11 +8,19 @@ import threading
 import time
 from collections import Counter, OrderedDict
 from pathlib import Path
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import catalog
 
 SEARCH_API = "https://jlcpcb.com/api/overseas-pcb-order/v1/shoppingCart/smtGood/selectSmtComponentList/v2"
+PRO_SEARCH_API = "https://pro.easyeda.com/api/v2/eda/product/search"
+_PRO_SKIP_ATTRS = {
+    "Supplier", "Supplier Part", "Manufacturer", "Manufacturer Part", "Supplier Footprint",
+    "JLCPCB Part Class", "Datasheet", "Add into BOM", "Convert to PCB", "Symbol",
+    "Designator", "Footprint", "3D Model", "3D Model Title", "3D Model Transform",
+    "Name", "LCSC Part Name",
+}
 HEADERS = {
     "Content-Type": "application/json",
     "Accept": "application/json",
@@ -306,15 +314,74 @@ def _parse_item(item):
     return part
 
 
+def has_wildcard(query):
+    return "*" in str(query or "")
+
+
+def _compile_wildcard(token):
+    clean = re.sub(r"\*+", "*", str(token or "").strip())
+    if not clean or clean == "*":
+        return None, True
+    parts = [re.escape(part) for part in clean.split("*")]
+    pattern = re.compile("^" + ".*".join(parts) + "$", re.IGNORECASE)
+    both_wild = clean.startswith("*") and clean.endswith("*")
+    return pattern, both_wild
+
+
+def matches_query(part, query):
+    tokens = str(query or "").split()
+    if not tokens:
+        return True
+    specs = part.get("specs") or {}
+    spec_vals = [str(v).strip() for v in specs.values() if v] if isinstance(specs, dict) else []
+    spec_text = " ".join(f"{k} {v}" for k, v in specs.items()) if isinstance(specs, dict) else ""
+    code_fields = [
+        str(part.get(field) or "").strip()
+        for field in ("mpn", "code")
+        if part.get(field)
+    ]
+    extra_fields = [
+        str(part.get(field) or "").strip()
+        for field in ("package", "maker", "display_value", "subcategory")
+        if part.get(field)
+    ]
+    desc = str(part.get("description") or "").strip()
+    folded_all = (" ".join(code_fields + extra_fields) + " " + desc + " " + spec_text).casefold()
+
+    for token in tokens:
+        if "*" not in token:
+            if token.casefold() not in folded_all:
+                return False
+            continue
+        pattern, both_wild = _compile_wildcard(token)
+        if pattern is None:
+            continue
+        if any(pattern.fullmatch(val) for val in code_fields):
+            continue
+        if both_wild:
+            if any(pattern.fullmatch(val) for val in extra_fields):
+                continue
+            if any(pattern.fullmatch(val) for val in spec_vals):
+                continue
+            if desc and pattern.fullmatch(desc):
+                continue
+        return False
+    return True
+
+
 def _build_payload(*, page=0, sort=("stock", True), query="", family="", subgroup="",
                    selected=None, basic_only=False, in_stock_only=True, page_size=catalog.PAGE_SIZE):
     sort_key, reverse = sort
+    sort_mode = (
+        "PRICE_SORT" if sort_key == "unit_price"
+        else ("MODEL_SORT" if sort_key == "mpn" else "STOCK_SORT")
+    )
     payload = {
         "currentPage": page + 1,
         "pageSize": page_size,
         "searchSource": "search",
         "stockFlag": bool(in_stock_only),
-        "sortMode": "PRICE_SORT" if sort_key == "unit_price" else "STOCK_SORT",
+        "sortMode": sort_mode,
         "sortASC": "DESC" if reverse else "ASC",
     }
     if query:
@@ -358,8 +425,330 @@ def _cache_key(payload):
 def _sort_value(row, sort_key):
     if sort_key == "stock":
         return int(row.get("stock") or 0)
+    if sort_key == "mpn":
+        return str(row.get("mpn") or row.get("code") or "").casefold()
     price = row.get("unit_price")
     return float(price) if isinstance(price, (int, float)) and price > 0 else 1e18
+
+
+def _sort_rows_local(rows, sort):
+    sort_key, reverse = sort
+    if sort_key == "mpn":
+        rows.sort(
+            key=lambda r: (str(r.get("mpn") or r.get("code") or "").casefold(), str(r.get("code") or "")),
+            reverse=reverse,
+        )
+    elif sort_key == "unit_price":
+        rows.sort(
+            key=lambda r: float(r["unit_price"]) if isinstance(r.get("unit_price"), (int, float)) and r["unit_price"] > 0 else 1e18,
+            reverse=reverse,
+        )
+    else:
+        rows.sort(key=lambda r: int(r.get("stock") or 0), reverse=reverse)
+
+
+def _pick_upstream_keyword(query, *, family="", subgroup="", selected=None,
+                           basic_only=False, in_stock_only=True):
+    chunks = []
+    seen = set()
+    has_scope = bool(family or subgroup or (selected and any(selected.values())))
+    for token in str(query or "").split():
+        is_wild = "*" in token
+        if is_wild and has_scope and re.fullmatch(r"C\d+\*", token, re.I):
+            continue
+        for seg in token.split("*"):
+            seg = seg.strip()
+            if not seg:
+                continue
+            low = seg.casefold()
+            if low not in seen:
+                seen.add(low)
+                chunks.append(seg)
+    if not chunks:
+        return ""
+    if len(chunks) == 1:
+        return chunks[0]
+    # Pick the chunk that yields the smallest non-zero candidate pool on JLCPCB (probed in parallel).
+    candidates = sorted(chunks, key=len, reverse=True)[:3]
+
+    def probe(term):
+        try:
+            _, tot, _ = _search_page(
+                page=0, sort=("stock", True), query=term, family=family,
+                subgroup=subgroup, selected=selected, basic_only=basic_only,
+                in_stock_only=in_stock_only, page_size=1,
+            )
+            return term, int(tot)
+        except Exception:
+            return term, 10**9
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+        results = list(pool.map(probe, candidates))
+    non_zero = [(term, tot) for term, tot in results if tot > 0]
+    if non_zero:
+        non_zero.sort(key=lambda pair: pair[1])
+        return non_zero[0][0]
+    return candidates[0]
+
+
+def _post_form_json(url, fields, *, timeout=15, limit=20_000_000):
+    body = urlencode(fields).encode("utf-8")
+    req = Request(
+        url,
+        data=body,
+        headers={
+            "User-Agent": "LCSC-Workbench/0.1",
+            "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+    with urlopen(req, timeout=timeout) as response:
+        raw = response.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("The remote response exceeded the expected size.")
+        return json.loads(raw)
+
+
+def _parse_pro_item(item):
+    code = str(item.get("number") or "").strip().upper()
+    device = item.get("device_info") if isinstance(item.get("device_info"), dict) else {}
+    attrs = device.get("attributes") if isinstance(device.get("attributes"), dict) else {}
+    tags = device.get("tags") if isinstance(device.get("tags"), dict) else {}
+    raw_parent = str(((tags.get("parent_tag") or {}).get("name") if isinstance(tags.get("parent_tag"), dict) else "") or "").strip()
+    raw_sub = str(((tags.get("child_tag") or {}).get("name") if isinstance(tags.get("child_tag"), dict) else "") or "").strip()
+    if raw_sub in catalog.SUBCATEGORY_OVERRIDES:
+        family, raw_sub = catalog.SUBCATEGORY_OVERRIDES[raw_sub]
+    else:
+        family = catalog.FAMILY_ALIASES.get(raw_parent, raw_parent) or "Others"
+
+    specs = {}
+    for k, v in attrs.items():
+        ks = str(k or "").strip()
+        vs = str(v or "").strip()
+        if ks and vs and vs != "-" and ks not in _PRO_SKIP_ATTRS:
+            specs[ks] = vs
+
+    cls_raw = str(item.get("JLCPCB Part Class") or attrs.get("JLCPCB Part Class") or "").strip().lower()
+    part_class = "Basic" if "basic" in cls_raw else ("Preferred" if "preferred" in cls_raw else "Extended")
+
+    value_key = catalog.VALUES.get(family)
+    display_value = specs.get(value_key, "") if value_key else ""
+    display_tolerance = specs.get("Tolerance", "") if value_key else ""
+
+    unit_price = None
+    prices = item.get("price") or []
+    if isinstance(prices, list) and prices:
+        tiers = []
+        for row in prices:
+            if isinstance(row, list) and len(row) >= 2:
+                try:
+                    qty = float(row[0])
+                    pr = float(row[1])
+                    if pr > 0:
+                        tiers.append((qty, pr))
+                except (TypeError, ValueError):
+                    pass
+        if tiers:
+            tiers.sort(key=lambda pair: pair[0])
+            unit_price = tiers[0][1]
+    if unit_price is None:
+        plist = item.get("priceList") or []
+        if isinstance(plist, list) and plist and isinstance(plist[0], dict):
+            try:
+                pr = float(plist[0].get("price") or 0)
+                if pr > 0:
+                    unit_price = pr
+            except (TypeError, ValueError):
+                pass
+
+    image = ""
+    imgs = item.get("image") or []
+    if isinstance(imgs, list):
+        for img in imgs:
+            if isinstance(img, dict):
+                cand = img.get("900x900") or img.get("224x224") or img.get("96x96") or ""
+                if cand:
+                    image = str(cand)
+                    break
+
+    raw_stock = item.get("stockNumber")
+    if raw_stock is None:
+        raw_stock = item.get("stock")
+    try:
+        stock = int(raw_stock or 0)
+    except (TypeError, ValueError):
+        stock = 0
+
+    part = {
+        "code": code,
+        "family": family,
+        "subcategory": raw_sub,
+        "mpn": str(item.get("mpn") or "").strip(),
+        "maker": str(item.get("manufacturer") or "").strip(),
+        "package": str(item.get("package") or "").strip(),
+        "part_class": part_class,
+        "display_value": display_value,
+        "display_tolerance": display_tolerance,
+        "stock": stock,
+        "unit_price": unit_price,
+        "description": str(device.get("description") or device.get("Description") or "").strip(),
+        "specs": specs,
+        "image": image,
+        "datasheet": catalog.datasheet_url(attrs.get("Datasheet") or ""),
+    }
+    _remember_part(part)
+    return part
+
+
+def _extract_ccode_prefix(query):
+    """If a wildcard token targets an LCSC C-code prefix (e.g. C7301*, C730*7, *C7301*), return that C-prefix."""
+    for token in str(query or "").split():
+        if "*" not in token:
+            continue
+        for seg in token.split("*"):
+            seg = seg.strip()
+            if re.fullmatch(r"C\d{2,10}", seg, re.I):
+                return seg.upper()
+    return ""
+
+
+def _row_matches_filters(row, *, family="", subgroup="", selected=None,
+                         basic_only=False, in_stock_only=True):
+    if in_stock_only and int(row.get("stock") or 0) <= 0:
+        return False
+    if basic_only and row.get("part_class") != "Basic":
+        return False
+    if family and row.get("family") != family:
+        return False
+    if subgroup and row.get("subcategory") != subgroup:
+        return False
+    chosen = selected or {}
+    if chosen.get("part_class") and row.get("part_class") not in chosen["part_class"]:
+        return False
+    if chosen.get("package") and row.get("package") not in chosen["package"]:
+        return False
+    if chosen.get("maker") and row.get("maker") not in chosen["maker"]:
+        return False
+    specs = row.get("specs") or {}
+    for key, vals in chosen.items():
+        if key in ("package", "maker", "part_class") or not vals:
+            continue
+        if specs.get(key) not in vals:
+            return False
+    return True
+
+
+def _pro_search_page(keyword, page=0, page_size=100):
+    cache_key = f"pro:{keyword}:{page}:{page_size}"
+    now = time.monotonic()
+    with _LOCK:
+        cached = _SEARCH_CACHE.get(cache_key)
+        if cached is not None and now - cached[0] < SEARCH_CACHE_TTL:
+            _SEARCH_CACHE.move_to_end(cache_key)
+            _, tot, rows = cached[1]
+            return tot, [dict(r) for r in rows]
+    resp = _post_form_json(PRO_SEARCH_API, {"keyword": keyword, "currPage": page + 1, "pageSize": page_size})
+    result = resp.get("result") if isinstance(resp, dict) else {}
+    total = int((result or {}).get("total") or 0)
+    plist = (result or {}).get("productList") or []
+    rows = [_parse_pro_item(item) for item in plist if isinstance(item, dict) and item.get("number")]
+    with _LOCK:
+        _SEARCH_CACHE[cache_key] = (time.monotonic(), (page, total, [dict(r) for r in rows]))
+        _SEARCH_CACHE.move_to_end(cache_key)
+        while len(_SEARCH_CACHE) > SEARCH_CACHE_MAX:
+            _SEARCH_CACHE.popitem(last=False)
+    return total, rows
+
+
+def _ccode_wildcard_search(prefix, *, page=0, sort=("stock", True), query="", family="", subgroup="",
+                           selected=None, basic_only=False, in_stock_only=True, is_cancelled=None):
+    def check_cancelled():
+        if is_cancelled is not None and is_cancelled():
+            raise SearchCancelled()
+
+    check_cancelled()
+    fetch_size = 40
+    raw_total, first_rows = _pro_search_page(prefix, page=0, page_size=fetch_size)
+    check_cancelled()
+    all_rows = list(first_rows)
+    max_pages = min(5, max(1, (raw_total + fetch_size - 1) // fetch_size)) if raw_total else 1
+    if max_pages > 1:
+        def fetch_extra(p_idx):
+            check_cancelled()
+            _, r = _pro_search_page(prefix, page=p_idx, page_size=fetch_size)
+            return r
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max_pages - 1)) as pool:
+            for extra in pool.map(fetch_extra, range(1, max_pages)):
+                all_rows.extend(extra)
+    check_cancelled()
+    dedup = {}
+    for row in all_rows:
+        code = row.get("code")
+        if code and code not in dedup:
+            dedup[code] = row
+    matched = [
+        row for row in dedup.values()
+        if _row_matches_filters(
+            row, family=family, subgroup=subgroup, selected=selected,
+            basic_only=basic_only, in_stock_only=in_stock_only,
+        ) and matches_query(row, query)
+    ]
+    _sort_rows_local(matched, sort)
+    total = len(matched)
+    actual_page = min(page, max(0, (total - 1) // catalog.PAGE_SIZE)) if total else 0
+    start = actual_page * catalog.PAGE_SIZE
+    return actual_page, total, matched[start:start + catalog.PAGE_SIZE]
+
+
+def _wildcard_search(*, page=0, sort=("stock", True), query="", family="", subgroup="",
+                     selected=None, basic_only=False, in_stock_only=True, is_cancelled=None):
+    def check_cancelled():
+        if is_cancelled is not None and is_cancelled():
+            raise SearchCancelled()
+
+    check_cancelled()
+    ccode_prefix = _extract_ccode_prefix(query)
+    if ccode_prefix:
+        return _ccode_wildcard_search(
+            ccode_prefix, page=page, sort=sort, query=query, family=family,
+            subgroup=subgroup, selected=selected, basic_only=basic_only,
+            in_stock_only=in_stock_only, is_cancelled=is_cancelled,
+        )
+    upstream = _pick_upstream_keyword(
+        query, family=family, subgroup=subgroup, selected=selected,
+        basic_only=basic_only, in_stock_only=in_stock_only,
+    )
+    check_cancelled()
+    fetch_size = 100
+    params = dict(sort=sort, query=upstream, family=family, subgroup=subgroup,
+                  selected=selected, basic_only=basic_only, in_stock_only=in_stock_only,
+                  page_size=fetch_size)
+    _, raw_total, first_rows = _search_page(page=0, **params)
+    check_cancelled()
+    all_rows = list(first_rows)
+    max_pages = min(5, max(1, (raw_total + fetch_size - 1) // fetch_size)) if raw_total else 1
+    if max_pages > 1:
+        def fetch_extra(p_idx):
+            check_cancelled()
+            _, _, r = _search_page(page=p_idx, **params)
+            return r
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, max_pages - 1)) as pool:
+            for extra in pool.map(fetch_extra, range(1, max_pages)):
+                all_rows.extend(extra)
+    check_cancelled()
+    dedup = {}
+    for row in all_rows:
+        code = row.get("code")
+        if code and code not in dedup:
+            dedup[code] = row
+    matched = [row for row in dedup.values() if matches_query(row, query)]
+    _sort_rows_local(matched, sort)
+    total = len(matched)
+    actual_page = min(page, max(0, (total - 1) // catalog.PAGE_SIZE)) if total else 0
+    start = actual_page * catalog.PAGE_SIZE
+    return actual_page, total, matched[start:start + catalog.PAGE_SIZE]
 
 
 def _search_page(*, page=0, sort=("stock", True), query="", family="", subgroup="",
@@ -420,6 +809,12 @@ def search(*, page=0, sort=("stock", True), query="", family="", subgroup="",
             raise SearchCancelled()
 
     check_cancelled()
+    if has_wildcard(query):
+        return _wildcard_search(
+            page=page, sort=sort, query=query, family=family, subgroup=subgroup,
+            selected=selected, basic_only=basic_only, in_stock_only=in_stock_only,
+            is_cancelled=is_cancelled,
+        )
     params = dict(sort=sort, query=query, family=family, subgroup=subgroup,
                   selected=selected, basic_only=basic_only, in_stock_only=in_stock_only)
     actual_page, total, rows = _search_page(page=page, **params)
@@ -751,7 +1146,14 @@ def facet_options(key, term="", page=0, *, query="", family="", subgroup="",
 
 def count_matches(*, query="", family="", subgroup="", selected=None,
                   basic_only=False, in_stock_only=True, **_extra):
-    """Lightweight live count of matching parts using pageSize=1."""
+    """Lightweight live count of matching parts using pageSize=1 (or wildcard-filtered count)."""
+    if has_wildcard(query):
+        _, total, _ = _wildcard_search(
+            page=0, sort=("stock", True), query=query, family=family,
+            subgroup=subgroup, selected=selected, basic_only=basic_only,
+            in_stock_only=in_stock_only,
+        )
+        return int(total)
     _, total, _ = _search_page(
         page=0, sort=("stock", True), query=query, family=family,
         subgroup=subgroup, selected=selected, basic_only=basic_only,

@@ -351,7 +351,7 @@ internal sealed class SetupForm : Form
     private static string ReadSetupVersion()
     {
         var attr = Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>();
-        string raw = attr?.InformationalVersion ?? "0.1.18-beta";
+        string raw = attr?.InformationalVersion ?? "0.1.19-beta";
         int plus = raw.IndexOf('+');
         return plus > 0 ? raw[..plus] : raw;
     }

@@ -6,8 +6,8 @@ labels: bug
 ---
 
 ## Environment
-- **Altium Designer version:** (e.g. 26.2.0.7 / Agile 26.8.1.50)
-- **LCSC Workbench version:** (e.g. v0.1.14-beta)
+- **Altium Designer version:** (e.g. 26.x / Agile 26.x)
+- **LCSC Workbench version:** (e.g. v0.1.19-beta)
 - **npnp version:** (run `npnp --version`, or write "Catalog only")
 - **Python version:**
 - **Node.js version:**

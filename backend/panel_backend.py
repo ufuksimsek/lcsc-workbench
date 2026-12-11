@@ -12,6 +12,8 @@ import altium
 import cad_preview
 import catalog
 import jlcpcb_live
+import jlcpcb_rules
+import jlcpcb_stackup
 
 CACHE_FILE = Path(__file__).resolve().parent / "data" / "parts_cache.json"
 WRITE = threading.Lock()
@@ -56,21 +58,16 @@ def filters(data):
 
 
 def _matches_query(part, query):
-    tokens = str(query or "").split()
-    if not tokens:
-        return True
-    specs = part.get("specs") or {}
-    spec_text = " ".join(f"{k} {v}" for k, v in specs.items()) if isinstance(specs, dict) else ""
-    haystack = " ".join(
-        str(part.get(field) or "")
-        for field in ("code", "mpn", "maker", "description", "package", "display_value", "subcategory")
-    ) + " " + spec_text
-    folded = haystack.casefold()
-    return all(token.casefold() in folded for token in tokens)
+    return jlcpcb_live.matches_query(part, query)
 
 
 def _sort_rows(rows, sort_key, descending):
-    if sort_key == "unit_price":
+    if sort_key == "mpn":
+        rows.sort(
+            key=lambda r: (str(r.get("mpn") or r.get("code") or "").casefold(), str(r.get("code") or "")),
+            reverse=descending,
+        )
+    elif sort_key == "unit_price":
         rows.sort(
             key=lambda r: float(r["unit_price"]) if isinstance(r.get("unit_price"), (int, float)) and r["unit_price"] > 0 else 1e18,
             reverse=descending,
@@ -79,20 +76,41 @@ def _sort_rows(rows, sort_key, descending):
         rows.sort(key=lambda r: int(r.get("stock") or 0), reverse=descending)
 
 
-def existing_rows(query=""):
+def _summarize_categories(rows):
+    counts = {}
+    for row in rows:
+        fam = str(row.get("family") or "").strip() or "Uncategorized"
+        sub = str(row.get("subcategory") or "").strip()
+        key = (fam, sub)
+        counts[key] = counts.get(key, 0) + 1
+    return [[fam, sub, cnt] for (fam, sub), cnt in sorted(counts.items(), key=lambda kv: (kv[0][0].casefold(), kv[0][1].casefold()))]
+
+
+def existing_rows(query="", family="", subgroup=""):
     installed = altium.installed()
     codes = list(installed.keys())
     resolved = jlcpcb_live.lookup_many(codes) if codes else {}
     if resolved:
         _persist_cache_async(resolved.keys())
-    result = []
+    all_rows = []
     for code, item in installed.items():
         row = resolved.get(code) or {
-            "code": code, "mpn": item["name"].rsplit("__", 1)[0], "stock": 0, "specs": {},
+            "code": code, "mpn": item["name"].rsplit("__", 1)[0],
+            "family": "Uncategorized", "subcategory": "", "stock": 0, "specs": {},
         }
+        if not row.get("family"):
+            row = {**row, "family": "Uncategorized"}
+        all_rows.append(row)
+    categories = _summarize_categories(all_rows)
+    result = []
+    for row in all_rows:
+        if family and row.get("family") != family:
+            continue
+        if subgroup and (row.get("subcategory") or "") != subgroup:
+            continue
         if _matches_query(row, query):
             result.append({key: row.get(key) for key in PART_FIELDS})
-    return result
+    return result, categories
 
 
 def favorite_rows(favorite_codes, query="", *, sort="stock", descending=True, page=0):
@@ -114,8 +132,79 @@ def favorite_rows(favorite_codes, query="", *, sort="stock", descending=True, pa
     }
 
 
+def _handle_rules(data):
+    action = str(data.get("rulesAction") or data.get("mode") or "preview")
+    options = data.get("options") if isinstance(data.get("options"), dict) else data
+    overrides = data.get("overrides") if isinstance(data.get("overrides"), dict) else None
+    if action == "export":
+        target = str(data.get("path", "")).strip()
+        if not target:
+            raise ValueError("Choose a destination path for the .RUL file.")
+        return jlcpcb_rules.export_rul(target, options, overrides)
+    if action == "exportPack":
+        target = str(data.get("path", "")).strip()
+        if not target:
+            raise ValueError("Choose a destination folder for the .RUL preset pack.")
+        files = jlcpcb_rules.export_preset_pack(target)
+        return {
+            "folder": str(Path(target).expanduser()),
+            "count": len(files),
+            "files": files,
+        }
+    preview = jlcpcb_rules.preview_rules(options, overrides)
+    try:
+        preview["defaultFolder"] = altium.settings().get("publications") or ""
+    except (OSError, RuntimeError):
+        preview["defaultFolder"] = ""
+    return preview
+
+
+def _handle_stackup(data):
+    action = str(data.get("stackupAction") or data.get("mode") or "preview")
+    options = data.get("options") if isinstance(data.get("options"), dict) else data
+    layer_roles = data.get("layerRoles") if isinstance(data.get("layerRoles"), dict) else None
+    if action == "generateText":
+        cfg, selected, _, annotated = jlcpcb_stackup.resolve_stackup(options, layer_roles)
+        return {
+            "stackupText": jlcpcb_stackup.generate_stackup_text(cfg, layer_roles),
+            "layers": selected["layers"],
+            "layerSpecs": annotated,
+            "code": selected["code"],
+            "filename": jlcpcb_stackup.suggested_filename(cfg, selected["code"]),
+        }
+    if action == "export":
+        target = str(data.get("path", "")).strip()
+        if not target:
+            raise ValueError("Choose a destination path for the .stackup file.")
+        return jlcpcb_stackup.export_stackup(target, options, layer_roles)
+    if action == "exportPack":
+        target = str(data.get("path", "")).strip()
+        if not target:
+            raise ValueError("Choose a destination folder for the .stackup preset pack.")
+        files = jlcpcb_stackup.export_preset_pack(target)
+        return {
+            "folder": str(Path(target).expanduser()),
+            "count": len(files),
+            "files": files,
+        }
+    preview = jlcpcb_stackup.preview_stackup(options, layer_roles)
+    try:
+        preview["defaultFolder"] = altium.settings().get("publications") or ""
+    except (OSError, RuntimeError):
+        preview["defaultFolder"] = ""
+    return preview
+
+
 def handle(command, data, progress):
+    if command == "rules":
+        return _handle_rules(data)
+    if command == "stackup":
+        return _handle_stackup(data)
     if command == "settings":
+        if data.get("rulesAction"):
+            return _handle_rules(data)
+        if data.get("stackupAction"):
+            return _handle_stackup(data)
         with CHANGE:
             return altium.save_settings(data) if data.get("save") is True else altium.settings()
     if command == "summary":
@@ -153,18 +242,19 @@ def handle(command, data, progress):
         query = filters(data)
         page = max(0, min(int(data.get("page", 0)), 100_000))
         sort = data.get("sort", "stock")
-        if sort not in ("stock", "unit_price"):
+        if sort not in ("stock", "unit_price", "mpn"):
             sort = "stock"
         descending = bool(data.get("descending", sort == "stock"))
 
         if data.get("onlyInstalled"):
-            rows = existing_rows(query["query"])
+            rows, categories = existing_rows(query["query"], query["family"], query["subgroup"])
+            if rows:
+                jlcpcb_live.overlay_live_stock(rows, sort_key=None)
+            _sort_rows(rows, sort, descending)
             count = len(rows)
             actual_page = min(page, max(0, (count - 1) // catalog.PAGE_SIZE)) if count else 0
             page_rows = rows[actual_page * catalog.PAGE_SIZE:(actual_page + 1) * catalog.PAGE_SIZE]
-            if page_rows:
-                jlcpcb_live.overlay_live_stock(page_rows, sort_key=None)
-            return {"page": actual_page, "total": count, "source": "live", "rows": page_rows}
+            return {"page": actual_page, "total": count, "source": "live", "rows": page_rows, "categories": categories}
 
         if data.get("onlyFavorites"):
             return favorite_rows(

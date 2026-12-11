@@ -192,12 +192,171 @@ begin
     Result := 'OK';
 end;
 
+function ActivePlacementTarget: String;
+var
+    Workspace: IWorkspace;
+    Focused: IDocument;
+    Kind, Ext: String;
+    Schematic: ISch_Document;
+    Board: IPCB_Board;
+begin
+    Result := '';
+    Workspace := GetWorkspace;
+    if Workspace <> nil then
+    begin
+        Focused := Workspace.DM_FocusedDocument;
+        if Focused <> nil then
+        begin
+            Kind := UpperCase(Focused.DM_DocumentKind);
+            Ext := UpperCase(ExtractFileExt(Focused.DM_FullPath));
+            if (Kind = 'SCH') and (Ext <> '.SCHLIB') then
+            begin
+                if (SchServer <> nil) and (SchServer.GetCurrentSchDocument <> nil) and
+                   (SchServer.GetCurrentSchDocument.ObjectID <> eSchLib) then
+                    Result := 'SCH';
+                Exit;
+            end;
+            if (Kind = 'PCB') and (Ext <> '.PCBLIB') then
+            begin
+                if (PCBServer <> nil) and (PCBServer.GetCurrentPCBBoard <> nil) then
+                    Result := 'PCB';
+                Exit;
+            end;
+            Exit;
+        end;
+    end;
+    Schematic := nil;
+    if SchServer <> nil then Schematic := SchServer.GetCurrentSchDocument;
+    if (Schematic <> nil) and (Schematic.ObjectID <> eSchLib) then
+    begin
+        Result := 'SCH';
+        Exit;
+    end;
+    Board := nil;
+    if PCBServer <> nil then Board := PCBServer.GetCurrentPCBBoard;
+    if Board <> nil then Result := 'PCB';
+end;
+
+function FirstPcbFootprint(Manager: IIntegratedLibraryManager; const LibraryFile, Symbol: String): String;
+begin
+    Result := '';
+    if Manager = nil then Exit;
+    if Manager.ModelCount(Symbol, LibraryFile, 'PCBLIB') > 0 then
+        Result := Manager.ModelName(Symbol, LibraryFile, 'PCBLIB', 0);
+end;
+
+function PlaceFootprintOnPcb(const LibraryFile, Symbol, Footprint, FastPcbLib, Designator, AckFile, AckText: String): String;
+var
+    Board: IPCB_Board;
+    LibComp: IPCB_LibComponent;
+    Comp: IPCB_Component;
+    Iter: IPCB_GroupIterator;
+    Prim, Clone: IPCB_Primitive;
+    PcbLibPath, DesText: String;
+begin
+    Result := 'Open and select a PcbDoc in Altium to place this footprint.';
+    if PCBServer = nil then Exit;
+    Board := PCBServer.GetCurrentPCBBoard;
+    if Board = nil then Exit;
+
+    PcbLibPath := FastPcbLib;
+    if (PcbLibPath = '') or not FileExists(PcbLibPath) then
+        PcbLibPath := WorkspaceRoot + 'Library\LCSC.PcbLib';
+    if not FileExists(PcbLibPath) then
+    begin
+        Result := 'Could not find the Workbench PCB footprint library.';
+        Exit;
+    end;
+
+    LibComp := PCBServer.LoadCompFromLibrary(Footprint, PcbLibPath);
+    if LibComp = nil then
+    begin
+        Result := 'Could not load footprint ' + Footprint + ' from library.';
+        Exit;
+    end;
+
+    DesText := Trim(Designator);
+    if DesText = '' then DesText := 'U?';
+
+    Board.SelectedObjects_Clear;
+    PCBServer.PreProcess;
+    try
+        Comp := PCBServer.PCBObjectFactory(eComponentObject, eNoDimension, eCreate_Default);
+        if Comp = nil then
+        begin
+            Result := 'Could not allocate PCB component object.';
+            Exit;
+        end;
+
+        Comp.SetState_Board(Board);
+        Comp.SetState_Layer(eTopLayer);
+        Comp.SetState_XLocation(LibComp.GetState_XLocation);
+        Comp.SetState_YLocation(LibComp.GetState_YLocation);
+        Comp.SetState_Pattern(Footprint);
+        Comp.SetState_SourceDesignator(DesText);
+        Comp.SetState_SourceLibReference(Symbol);
+        Comp.SetState_SourceCompDesignItemID(Symbol);
+        Comp.SetState_SourceComponentLibrary(LibraryFile);
+        Comp.SetState_SourceFootprintLibrary(LibraryFile);
+        if LibComp.GetState_Description <> '' then
+            Comp.SetState_FootprintDescription(LibComp.GetState_Description);
+        Comp.SetState_NameOn(True);
+        Comp.SetState_CommentOn(False);
+        if Comp.Name <> nil then
+        begin
+            Comp.Name.Text := DesText;
+            Comp.Name.Size := MilsToCoord(32);
+            Comp.Name.Width := MilsToCoord(6);
+        end;
+        if Comp.Comment <> nil then
+        begin
+            Comp.Comment.Text := Symbol;
+            Comp.Comment.Size := MilsToCoord(32);
+            Comp.Comment.Width := MilsToCoord(6);
+        end;
+
+        Iter := LibComp.GroupIterator_Create;
+        try
+            Prim := Iter.FirstPCBObject;
+            while Prim <> nil do
+            begin
+                Clone := Prim.Replicate;
+                if Clone <> nil then
+                    Comp.AddPCBObject(Clone);
+                Prim := Iter.NextPCBObject;
+            end;
+        finally
+            LibComp.GroupIterator_Destroy(Iter);
+        end;
+
+        Comp.MoveToXY(Board.XOrigin, Board.YOrigin);
+        Comp.SetState_XSizeYSize;
+        Board.AddPCBObject(Comp);
+        Comp.AutoPosition_NameComment;
+        PCBServer.SendMessageToRobots(Board.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Comp.I_ObjectAddress);
+    finally
+        PCBServer.PostProcess;
+    end;
+
+    Board.SelectedObjects_Add(Comp);
+    Comp.SetState_Selected(True);
+    Board.ViewManager_FullUpdate;
+    Board.GraphicallyInvalidate;
+
+    { Acknowledge before starting interactive cursor placement so the panel unblocks immediately. }
+    if AckFile <> '' then Reply(AckFile, AckText);
+    ResetParameters;
+    AddStringParameter('RepositionSelected', 'True');
+    RunProcess('PCB:PlaceComponent');
+    Result := 'OK';
+end;
+
 procedure ApplyWorkbenchLibrary;
 var
     Request: TMemIniFile;
-    LibraryFile, RetireFile, StatusFile, Symbol, StatusText: String;
+    LibraryFile, RetireFile, StatusFile, Symbol, StatusText, Target, Footprint, FastPcbLib, Designator: String;
     Count, Reload, Place: Integer;
-    Schematic: ISch_Document;
+    Manager: IIntegratedLibraryManager;
 begin
     if not FileExists(QueueFolder + 'compile.control') then Exit;
     Request := TMemIniFile.Create(QueueFolder + 'compile.control');
@@ -206,6 +365,9 @@ begin
         LibraryFile := Request.ReadString('Publish', 'Library', '');
         RetireFile := Request.ReadString('Publish', 'Retire', '');
         Symbol := Request.ReadString('Publish', 'Symbol', '');
+        Footprint := Request.ReadString('Publish', 'Footprint', '');
+        FastPcbLib := Request.ReadString('Publish', 'FastPcbLib', '');
+        Designator := Request.ReadString('Publish', 'Designator', '');
         Count := Request.ReadInteger('Publish', 'Count', -1);
         Reload := Request.ReadInteger('Publish', 'Reload', 0);
         Place := Request.ReadInteger('Publish', 'Place', 0);
@@ -220,11 +382,30 @@ begin
     end;
     if (StatusText = 'OK') and (Place = 1) and (Symbol <> '') then
     begin
-        Schematic := nil;
-        if SchServer <> nil then Schematic := SchServer.GetCurrentSchDocument;
-        if (Schematic = nil) or (Schematic.ObjectID = eSchLib) then
+        Target := ActivePlacementTarget;
+        if Target = '' then
         begin
-            Reply(StatusFile, 'OK|PLACE_ERR:Open and select a SchDoc in Altium to place this part.');
+            Reply(StatusFile, 'OK|PLACE_ERR:Open and select a SchDoc or PcbDoc in Altium to place this part.');
+            Exit;
+        end;
+        if Target = 'PCB' then
+        begin
+            if Footprint = '' then
+            begin
+                Manager := IntegratedLibraryManager;
+                Footprint := FirstPcbFootprint(Manager, LibraryFile, Symbol);
+            end;
+            if Footprint = '' then
+            begin
+                Reply(StatusFile, 'OK|PLACE_ERR:This part has no PCB footprint in the Workbench library.');
+                Exit;
+            end;
+            try
+                StatusText := PlaceFootprintOnPcb(LibraryFile, Symbol, Footprint, FastPcbLib, Designator, StatusFile, 'OK|PLACED');
+            except
+                StatusText := 'Altium could not place this footprint on the active PCB.';
+            end;
+            if StatusText <> 'OK' then Reply(StatusFile, 'OK|PLACE_ERR:' + StatusText);
             Exit;
         end;
         ResetParameters;
@@ -237,16 +418,33 @@ begin
     Reply(StatusFile, StatusText);
 end;
 
-function StartPlacement(const LibraryFile, Symbol, StatusFile: String): String;
+function StartPlacement(const LibraryFile, Symbol, RequestedFootprint, FastPcbLib, Designator, StatusFile: String): String;
 var
-    Schematic: ISch_Document;
+    Target, Footprint: String;
     Manager: IIntegratedLibraryManager;
 begin
-    Result := 'Open and select a SchDoc in Altium to place this part.';
-    if SchServer = nil then Exit;
-    Schematic := SchServer.GetCurrentSchDocument;
-    if Schematic = nil then Exit;
-    if Schematic.ObjectID = eSchLib then Exit;
+    Result := 'Open and select a SchDoc or PcbDoc in Altium to place this part.';
+    Target := ActivePlacementTarget;
+    if Target = '' then Exit;
+
+    if Target = 'PCB' then
+    begin
+        Footprint := RequestedFootprint;
+        if Footprint = '' then
+        begin
+            Result := ApplyLibrary(LibraryFile, '', '', -1, False);
+            if Result <> 'OK' then Exit;
+            Manager := IntegratedLibraryManager;
+            Footprint := FirstPcbFootprint(Manager, LibraryFile, Symbol);
+        end;
+        if Footprint = '' then
+        begin
+            Result := 'The selected part has no PCB footprint in the Workbench library.';
+            Exit;
+        end;
+        Result := PlaceFootprintOnPcb(LibraryFile, Symbol, Footprint, FastPcbLib, Designator, StatusFile + '.active', 'ACTIVE');
+        Exit;
+    end;
 
     Result := ApplyLibrary(LibraryFile, '', '', -1, False);
     if Result <> 'OK' then Exit;
@@ -267,7 +465,7 @@ end;
 procedure PlaceWorkbenchPart;
 var
     Request: TMemIniFile;
-    LibraryFile, StatusFile, Symbol, StatusText: String;
+    LibraryFile, StatusFile, Symbol, Footprint, FastPcbLib, Designator, StatusText: String;
 begin
     if not FileExists(QueueFolder + 'place.control') then Exit;
     Request := TMemIniFile.Create(QueueFolder + 'place.control');
@@ -275,6 +473,9 @@ begin
         StatusFile := Request.ReadString('Place', 'Status', '');
         LibraryFile := Request.ReadString('Place', 'Library', '');
         Symbol := Request.ReadString('Place', 'Symbol', '');
+        Footprint := Request.ReadString('Place', 'Footprint', '');
+        FastPcbLib := Request.ReadString('Place', 'FastPcbLib', '');
+        Designator := Request.ReadString('Place', 'Designator', '');
     finally
         Request.Free;
     end;
@@ -282,7 +483,7 @@ begin
         (Pos('place-', ExtractFileName(StatusFile)) <> 1) or
         (ExtractFileExt(StatusFile) <> '.status') then Exit;
     try
-        StatusText := StartPlacement(LibraryFile, Symbol, StatusFile);
+        StatusText := StartPlacement(LibraryFile, Symbol, Footprint, FastPcbLib, Designator, StatusFile);
     except
         StatusText := 'Altium could not start interactive placement.';
     end;

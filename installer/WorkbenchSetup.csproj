@@ -10,7 +10,7 @@
     <RootNamespace>LCSCWorkbenchSetup</RootNamespace>
     <Product>LCSC Workbench for Altium Designer</Product>
     <Company>LCSC Workbench</Company>
-    <SetupVersion Condition="'$(SetupVersion)' == ''">0.1.18-beta</SetupVersion>
+    <SetupVersion Condition="'$(SetupVersion)' == ''">0.1.19-beta</SetupVersion>
     <InformationalVersion>$(SetupVersion)</InformationalVersion>
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>false</SelfContained>

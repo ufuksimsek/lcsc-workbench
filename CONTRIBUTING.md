@@ -7,13 +7,14 @@ Thank you for your interest in contributing to **LCSC Workbench for Altium Desig
 LCSC Workbench is split into four small, decoupled layers:
 
 ```text
-Altium Designer (C# .NET 8 Plugin: panel/Plugin.cs, panel/WorkbenchForm.cs)
+Altium Designer (C# .NET 8 Plugin: panel/Plugin.cs, panel/WorkbenchForm.cs, PcbRuleApplier.cs, PcbStackupApplier.cs)
   └── Embedded WebView2 UI (panel/ui/*, panel/preview3d/*)
         │  JSON messages over window.chrome.webview
         ▼
 Python 3.13+ Backend (backend/panel_backend.py)
   ├── catalog.py / jlcpcb_live.py / categories.json (Live JLCPCB search + lightweight cache)
   ├── cad_preview.py (EasyEDA 2D SVG sanitization, footprint geometry & 3D OBJ fetch)
+  ├── jlcpcb_rules.py / jlcpcb_stackup.py (JLCPCB .RUL design rules & live .stackup generator)
   └── altium.py (library workflow orchestration & npnp invocation)
         │  subprocesses + queue files in %LOCALAPPDATA%\LCSCWorkbench\Beta\integration\ipc
         ▼
@@ -34,7 +35,7 @@ Altium DelphiScript Host Bridge (integration/altium-bridge/WorkbenchHost.pas)
 ## Development Setup
 
 ### Prerequisites
-- Windows with Altium Designer 26.x (tested on 26.2 and 26.8 Agile)
+- Windows with Altium Designer 26.x (.NET 8 / WebView2)
 - Python 3.13+
 - Node.js 20+ (with npm)
 - .NET 8 SDK (only needed when editing `panel/*.cs`, `installer/*.cs`, or building the release `Setup.exe` / ZIP)

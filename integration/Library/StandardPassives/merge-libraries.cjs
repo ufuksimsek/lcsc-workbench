@@ -48,14 +48,64 @@ function parameters(record) {
   return record.toString('latin1', 4).replace(/\0$/, '').split('|').filter(Boolean);
 }
 
+function sanitizeSchematicKey(name) {
+  return String(name || '').replace(/[\\/:*?"<>|!]/g, '_').slice(0, 31) || 'Component';
+}
+
 function schematicAliases(file) {
   const fields = parameters(stream(file, 'SectionKeys'));
   const result = new Map();
   for (const field of fields) {
     const match = /^LIBREF(\d+)=(.*)$/i.exec(field);
-    if (match) result.set(match[2], parameter(fields, 'SectionKey' + match[1]));
+    if (match) {
+      const key = parameter(fields, 'SectionKey' + match[1]);
+      if (key) result.set(fold(match[2]), key);
+    }
   }
   return result;
+}
+
+function hasSubtreeData(file, key) {
+  if (!key) return false;
+  const target = fold(file.FullPaths[0] + key + '/Data');
+  return file.FullPaths.some((name, index) => fold(name) === target && file.FileIndex[index].type === 2);
+}
+
+function schematicDataIndex(file) {
+  const index = new Map();
+  const rootPrefix = file.FullPaths[0];
+  file.FullPaths.forEach((fullPath, i) => {
+    if (!fullPath || file.FileIndex[i].type !== 2) return;
+    const rel = fullPath.slice(rootPrefix.length);
+    const slash = rel.indexOf('/');
+    if (slash <= 0 || fold(rel.slice(slash + 1)) !== 'DATA') return;
+    const sectionKey = rel.slice(0, slash);
+    const data = file.FileIndex[i].content;
+    if (!data || data.length < 5) return;
+    const len = data.readUInt32LE(0) & 0xffffff;
+    if (len < 1 || 4 + len > data.length) return;
+    const first = data.subarray(4, 4 + len).toString('latin1');
+    const libRef = first.match(/\|LIBREFERENCE=([^|\x00]+)/i)?.[1];
+    if (libRef && !index.has(fold(libRef))) index.set(fold(libRef), sectionKey);
+  });
+  return index;
+}
+
+function resolveSchematicKey(file, name, index, fields, aliases, dataIndexRef) {
+  const candidates = [
+    aliases.get(fold(name)),
+    parameter(fields, 'SectionKey' + index),
+    name.slice(0, 31),
+    name.replace(/[\\/]/g, '_').slice(0, 31),
+    sanitizeSchematicKey(name),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && hasSubtreeData(file, candidate)) return candidate;
+  }
+  if (!dataIndexRef.map) dataIndexRef.map = schematicDataIndex(file);
+  const byData = dataIndexRef.map.get(fold(name));
+  if (byData && hasSubtreeData(file, byData)) return byData;
+  return sanitizeSchematicKey(name);
 }
 
 function parameter(fields, key) {
@@ -158,7 +208,17 @@ function remapFontIds(data, fontMap) {
 
 function schematicLibrary(files, output) {
   const base = read(files[0]);
-  const used = rootKeys(base);
+  const out = CFB.utils.cfb_new();
+  const reservedTop = new Set(['FILEHEADER', 'SECTIONKEYS', '\x01SH33TJ5']);
+  const used = new Set(['FILEHEADER', 'STORAGE', 'LIBADDITIONAL', 'SECTIONKEYS']);
+  const rootPrefix = base.FullPaths[0];
+  base.FullPaths.forEach((fullPath, idx) => {
+    if (!fullPath || base.FileIndex[idx].type !== 2) return;
+    const rel = fullPath.slice(rootPrefix.length);
+    if (!rel || rel.includes('/') || reservedTop.has(fold(rel))) return;
+    setStream(out, rel, base.FileIndex[idx].content ?? empty);
+    used.add(fold(rel));
+  });
   const components = new Map();
   let commonHeader, mergedFonts, hasBinaryIndex;
   let weight = 1;
@@ -175,6 +235,7 @@ function schematicLibrary(files, output) {
       : fields;
     const count = Number(parameter(normalizedFields, 'CompCount'));
     const aliases = schematicAliases(file);
+    const dataIndexRef = { map: null };
     const fileFonts = parseFonts(normalizedFields);
     const fontMap = new Map();
     if (fileIndex === 0) {
@@ -214,13 +275,13 @@ function schematicLibrary(files, output) {
     for (let index = 0; index < count; index++) {
       const name = names[index];
       if (components.has(fold(name))) throw new Error('Duplicate schematic symbol ' + name);
-      const sourceKey = aliases.get(name) || name.replace(/[\\/]/g, '_').slice(0, 31);
-      const targetKey = fileIndex === 0 ? sourceKey : allocateKey(sourceKey, used);
+      const sourceKey = resolveSchematicKey(file, name, index, fields, aliases, dataIndexRef);
+      const targetKey = allocateKey(sanitizeSchematicKey(sourceKey), used);
       const children = subtree(file, sourceKey);
       for (const [child, data] of children) {
         let nextData = child === 'Data' && !isMergedSource ? pcbLink(data) : data;
         if (child === 'Data' && fontMap.size) nextData = remapFontIds(nextData, fontMap);
-        setStream(base, targetKey + '/' + child, nextData);
+        setStream(out, targetKey + '/' + child, nextData);
       }
       const suffix = new RegExp('^(?:%UTF8%)?(?:LibRef|CompDescr|PartCount)' + index + '=', 'i');
       const rowFields = fields.filter(field => suffix.test(field)).map(field =>
@@ -232,15 +293,15 @@ function schematicLibrary(files, output) {
   const fields = rows.flatMap((row, index) => row.fields.map(field =>
     field.replace(/\d+=/, index + '=')));
   const aliases = rows.filter(row => row.name !== row.targetKey);
-  setStream(base, 'FileHeader', Buffer.concat([
+  setStream(out, 'FileHeader', Buffer.concat([
     textFrame('|' + [...commonHeader, ...serializeFonts(mergedFonts), 'WEIGHT=' + weight, 'COMPCOUNT=' + rows.length, ...fields].join('|')),
     ...(hasBinaryIndex ? [uint(rows.length), ...rows.map(row => pascal(row.name))] : []),
   ]));
   if (aliases.length || stream(base, 'SectionKeys').length) {
-    setStream(base, 'SectionKeys', textFrame('|KeyCount=' + aliases.length +
+    setStream(out, 'SectionKeys', textFrame('|KeyCount=' + aliases.length +
       aliases.map((row, index) => '|LibRef' + index + '=' + row.name + '|SectionKey' + index + '=' + row.targetKey).join('')));
   }
-  CFB.writeFile(base, output);
+  CFB.writeFile(out, output);
 }
 
 function pcbIndex(file) {
@@ -342,19 +403,22 @@ function removeSchematicComponent(sourceFile, outputFile, symbolName) {
   const weight = Number(parameter(fields, 'Weight')) || 1;
 
   const targetFold = fold(symbolName);
+  const dataIndexRef = { map: null };
+  const used = new Set(['FILEHEADER', 'STORAGE', 'LIBADDITIONAL', 'SECTIONKEYS']);
   const kept = [];
   let removedKey = null;
   for (let index = 0; index < count; index++) {
     const name = names[index];
-    const sourceKey = aliases.get(name) || name.replace(/[\\/]/g, '_').slice(0, 31);
+    const sourceKey = resolveSchematicKey(file, name, index, fields, aliases, dataIndexRef);
     if (fold(name) === targetFold) {
       removedKey = sourceKey;
       continue;
     }
+    const targetKey = allocateKey(sanitizeSchematicKey(sourceKey), used);
     const suffix = new RegExp('^(?:%UTF8%)?(?:LibRef|CompDescr|PartCount)' + index + '=', 'i');
     const rowFields = fields.filter(field => suffix.test(field)).map(field =>
       header.includes(Buffer.from('|' + field + '|||', 'latin1')) ? field + '||' : field);
-    kept.push({ name, targetKey: sourceKey, fields: rowFields });
+    kept.push({ name, sourceKey, targetKey, fields: rowFields });
   }
   if (!removedKey) throw new Error('Schematic symbol not found in LCSC.SchLib: ' + symbolName);
   if (kept.length === 0) throw new Error('At least one component must remain in LCSC.IntLib.');
@@ -366,7 +430,7 @@ function removeSchematicComponent(sourceFile, outputFile, symbolName) {
   const libAdditional = stream(file, 'LibAdditional');
   if (libAdditional.length) setStream(clean, 'LibAdditional', libAdditional);
   for (const row of kept) {
-    for (const [child, data] of subtree(file, row.targetKey)) {
+    for (const [child, data] of subtree(file, row.sourceKey)) {
       setStream(clean, row.targetKey + '/' + child, data);
     }
   }
@@ -385,4 +449,55 @@ function removeSchematicComponent(sourceFile, outputFile, symbolName) {
   CFB.writeFile(clean, outputFile);
 }
 
-module.exports = { schematicLibrary, pcbLibrary, removeSchematicComponent };
+function extractSingleFootprint(sourceFile, footprintName, outputFile) {
+  const file = read(sourceFile);
+  const { header, entries } = pcbIndex(file);
+  const target = entries.find(([name]) => fold(name) === fold(footprintName));
+  if (!target) throw new Error('Footprint not found in PCB library: ' + footprintName);
+  const [name, key] = target;
+  const children = subtree(file, key);
+  const fpData = children.get('Data') || empty;
+  const neededIds = new Set(
+    [...fpData.toString('latin1').matchAll(/\|MODELID=(\{[^}]+\})/gi)].map(m => fold(m[1])),
+  );
+
+  const clean = CFB.utils.cfb_new();
+  for (const meta of ['FileHeader', 'Library/LayerKindMapping/Header', 'Library/LayerKindMapping/Data',
+    'Library/EmbeddedFonts', 'FileVersionInfo/Header', 'FileVersionInfo/Data']) {
+    const content = stream(file, meta);
+    if (content.length) setStream(clean, meta, content);
+  }
+  for (const table of ['Textures', 'ModelsNoEmbed', 'PadViaLibrary']) {
+    const h = stream(file, 'Library/' + table + '/Header');
+    if (h.length) setStream(clean, 'Library/' + table + '/Header', uint(0));
+  }
+  for (const [child, data] of children) {
+    setStream(clean, key + '/' + child, data);
+  }
+
+  const keptModels = [];
+  const modelsRaw = stream(file, 'Library/Models/Data');
+  if (modelsRaw.length && neededIds.size) {
+    const modelRecords = records(modelsRaw);
+    for (const [index, record] of modelRecords.entries()) {
+      const id = fold(parameter(parameters(record), 'ID') || '');
+      if (!id || !neededIds.has(id)) continue;
+      const blob = stream(file, 'Library/Models/' + index);
+      if (blob.length) keptModels.push({ record, blob });
+    }
+  }
+  setStream(clean, 'Library/Data', Buffer.concat([header, uint(1), pascal(name)]));
+  setStream(clean, 'Library/Header', uint(1));
+  if (name !== key) {
+    setStream(clean, 'SectionKeys', Buffer.concat([uint(1), pascal(name), pascal(key)]));
+  }
+  setStream(clean, 'Library/Models/Header', uint(keptModels.length));
+  setStream(clean, 'Library/Models/Data', Buffer.concat(keptModels.map(m => m.record)));
+  for (const [index, asset] of keptModels.entries()) {
+    setStream(clean, 'Library/Models/' + index, asset.blob);
+  }
+  CFB.writeFile(clean, outputFile);
+  return { name, modelCount: keptModels.length };
+}
+
+module.exports = { schematicLibrary, pcbLibrary, removeSchematicComponent, extractSingleFootprint };

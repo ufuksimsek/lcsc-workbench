@@ -229,3 +229,72 @@ test('update-intlib recovers stale locks from dead PIDs and respects live locks'
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('schematicLibrary & removeSchematicComponent survive Altium save with asterisk/special chars (Issue #1)', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lcsc-wb-issue1-'));
+  try {
+    // Step 1: Initial import of 2.54-1*6__C5156615 (contains '*') and C475164
+    const schStar = path.join(dir, 'C5156615.SchLib');
+    const schOther = path.join(dir, 'C475164.SchLib');
+    const schNew = path.join(dir, 'C204580.SchLib');
+    writeSyntheticSchLib(schStar, { libRef: '2.54-1*6__C5156615', lcscCode: 'C5156615', modelName: 'HDR-6', sectionKey: '2.54-1*6__C5156615' });
+    writeSyntheticSchLib(schOther, { libRef: 'EDITME__C475164', lcscCode: 'C475164', modelName: 'SOIC-8' });
+    writeSyntheticSchLib(schNew, { libRef: 'NEWPART__C204580', lcscCode: 'C204580', modelName: 'R0603' });
+
+    const mergedInitial = path.join(dir, 'LCSC.SchLib');
+    schematicLibrary([schStar, schOther], mergedInitial);
+    const initialCfb = CFB.read(mergedInitial, { type: 'file' });
+    // Asterisk must be sanitized to OLE-safe '_' and indexed in SectionKeys immediately.
+    assert.ok(CFB.find(initialCfb, '/2.54-1_6__C5156615/Data'));
+    assert.equal(CFB.find(initialCfb, '/2.54-1*6__C5156615/Data'), null);
+    const initialKeys = CFB.find(initialCfb, '/SectionKeys').content.toString('latin1');
+    assert.ok(initialKeys.includes('|LibRef0=2.54-1*6__C5156615|SectionKey0=2.54-1_6__C5156615'));
+
+    // Step 2A: Simulate Altium editing EDITME__C475164 and saving LCSC.SchLib without binary index or SectionKeys,
+    // while Altium itself stores 2.54-1*6__C5156615 under sanitized key '2.54-1_6__C5156615'.
+    const altiumSavedA = path.join(dir, 'LCSC-altium-A.SchLib');
+    const cfbA = CFB.utils.cfb_new();
+    const textHeaderA = '|HEADER=Protel for Windows - Schematic Library Editor Binary File Version 5.0|WEIGHT=10|FONTIDCOUNT=1|SIZE1=10|FONTNAME1=Times New Roman|COMPCOUNT=2|LIBREF0=2.54-1*6__C5156615|COMPDESCR0=Header|PARTCOUNT0=2|LIBREF1=EDITME__C475164|COMPDESCR1=Edited|PARTCOUNT1=2';
+    CFB.utils.cfb_add(cfbA, 'FileHeader', textFrame(textHeaderA), { unsafe: true });
+    CFB.utils.cfb_add(cfbA, 'Storage', Buffer.from([1, 0, 0, 0, 0]), { unsafe: true });
+    CFB.utils.cfb_add(cfbA, '2.54-1_6__C5156615/Data', textFrame('|RECORD=1|LIBREFERENCE=2.54-1*6__C5156615|PARTCOUNT=2|DISPLAYMODECOUNT=1'), { unsafe: true });
+    CFB.utils.cfb_add(cfbA, 'EDITME__C475164/Data', textFrame('|RECORD=1|LIBREFERENCE=EDITME__C475164|PARTCOUNT=2|DISPLAYMODECOUNT=1'), { unsafe: true });
+    CFB.writeFile(cfbA, altiumSavedA);
+
+    // Step 3A: Importing any new component (C204580) must succeed with zero "Missing component stream" error.
+    const mergedAfterA = path.join(dir, 'LCSC-after-A.SchLib');
+    schematicLibrary([altiumSavedA, schNew], mergedAfterA);
+    const afterACfb = CFB.read(mergedAfterA, { type: 'file' });
+    const afterAFh = CFB.find(afterACfb, '/FileHeader').content.toString('latin1');
+    assert.match(afterAFh, /COMPCOUNT=3/);
+    assert.ok(CFB.find(afterACfb, '/2.54-1_6__C5156615/Data'));
+    assert.ok(CFB.find(afterACfb, '/EDITME__C475164/Data'));
+    assert.ok(CFB.find(afterACfb, '/NEWPART__C204580/Data'));
+
+    // Step 2B: Even if Altium renamed the storage folder arbitrarily (e.g. 'RENAMED_HDR') without SectionKeys,
+    // the Data-stream LIBREFERENCE fallback must still locate it cleanly.
+    const altiumSavedB = path.join(dir, 'LCSC-altium-B.SchLib');
+    const cfbB = CFB.utils.cfb_new();
+    CFB.utils.cfb_add(cfbB, 'FileHeader', textFrame(textHeaderA), { unsafe: true });
+    CFB.utils.cfb_add(cfbB, 'Storage', Buffer.from([1, 0, 0, 0, 0]), { unsafe: true });
+    CFB.utils.cfb_add(cfbB, 'RENAMED_HDR/Data', textFrame('|RECORD=1|LIBREFERENCE=2.54-1*6__C5156615|PARTCOUNT=2|DISPLAYMODECOUNT=1'), { unsafe: true });
+    CFB.utils.cfb_add(cfbB, 'EDITME__C475164/Data', textFrame('|RECORD=1|LIBREFERENCE=EDITME__C475164|PARTCOUNT=2|DISPLAYMODECOUNT=1'), { unsafe: true });
+    CFB.writeFile(cfbB, altiumSavedB);
+
+    const mergedAfterB = path.join(dir, 'LCSC-after-B.SchLib');
+    schematicLibrary([altiumSavedB, schNew], mergedAfterB);
+    const afterBCfb = CFB.read(mergedAfterB, { type: 'file' });
+    assert.ok(CFB.find(afterBCfb, '/RENAMED_HDR/Data'));
+    const afterBKeys = CFB.find(afterBCfb, '/SectionKeys').content.toString('latin1');
+    assert.ok(afterBKeys.includes('|LibRef0=2.54-1*6__C5156615|SectionKey0=RENAMED_HDR'));
+
+    // Step 4: Removing EDITME__C475164 from Altium-saved library must also preserve 2.54-1*6__C5156615 cleanly.
+    const removedOut = path.join(dir, 'LCSC-removed.SchLib');
+    removeSchematicComponent(altiumSavedA, removedOut, 'EDITME__C475164');
+    const removedCfb = CFB.read(removedOut, { type: 'file' });
+    assert.ok(CFB.find(removedCfb, '/2.54-1_6__C5156615/Data'));
+    assert.equal(CFB.find(removedCfb, '/EDITME__C475164/Data'), null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

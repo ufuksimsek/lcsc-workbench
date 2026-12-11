@@ -2,6 +2,18 @@
 
 All notable changes to **LCSC Workbench for Altium Designer** are documented here.
 
+## v0.1.19-beta
+
+### Added
+- **JLCPCB Design Rules Studio (`.RUL`) & One-Click `Apply to Active PCB` (`backend/jlcpcb_rules.py`, `panel/PcbRuleApplier.cs`, `rules/`)**: context-sensitive **PCB Rules** toolbar button (visible only when a `.PcbDoc` is active) with official JLCPCB capability presets (1L/2L/4L/6+L, 1–4.5 oz outer copper, 0.5–2 oz inner copper, Recommended / Standard Min / Fine Pitch, Green vs Black/White soldermask, CNC Routed vs V-Cut edge), 4-tab editable rule studio (`Electrical` with live 7×7 Clearance Matrix preview, `Routing & Vias`, `Plane & Mask`, `Manufacturing`), live `mm ↔ mil` conversion, hard-minimum DFM warnings, `.RUL` / preset pack export, and direct board application with `Ctrl+Z` undo and optional full rule replacement.
+- **JLCPCB Live Layer Stackup Studio (`.stackup`) & Direct `Apply to Active PCB` (`backend/jlcpcb_stackup.py`, `panel/PcbStackupApplier.cs`, `stackups/`)**: context-sensitive **Stackup** toolbar button (visible on `.PcbDoc` and Layer Stack Manager tabs) that queries JLCPCB's live impedance stackup templates (4L–16L) alongside standard 2L FR-4 (`0.4–2.0 mm`), merges consecutive prepreg/core layers with thickness-weighted `Dk`, names copper layers **`L1, L2, L3...`**, allows toggling inner layers between `Signal` and `Plane`, exports native `.stackup` files/packs, and applies directly to the active PCB via Altium's Layer Stack Manager engine with a **layer-reduction safety confirmation** when moving to fewer copper layers.
+- **Fast Direct `.PcbDoc` Footprint Placement (`integration/altium-bridge/WorkbenchHost.pas`, `update-intlib.cjs`, `merge-libraries.cjs`)**: clicking **Place** or **Add to Library and Place** while a `.PcbDoc` is active places the footprint (with 3D STEP body, real schematic designator such as `R?`/`C?`/`U?`/`IC?`, and JLCPCB-compliant `32 mil / 6 mil` silkscreen text) directly onto the PCB cursor by extracting only the target footprint into a lightweight temporary `.PcbLib`.
+- **`*` Wildcard Search, Part Code Sorting & `LCSC.IntLib` Category Filter**: supports `*` wildcards on MPNs and LCSC `C` codes (`24LC*`, `*ZGT6`, `STM32*ZGT6`, `C73016*`), adds **Part Code A→Z / Z→A** sorting, and adds category filtering inside the **`LCSC.IntLib`** tab.
+
+### Fixed
+- **Missing component stream after editing `LCSC.SchLib` in Altium (fixes #1)**: `merge-libraries.cjs` now sanitizes all OLE-forbidden characters (`\ / : * ? " < > | !`) in schematic section keys, matches `SectionKeys` case-insensitively, falls back to scanning `Data` streams' `LIBREFERENCE` records, and writes clean CFB containers on both merge and remove so symbols containing `*` (e.g. `2.54-1*6__C5156615`) survive manual Altium library edits.
+- **COM `Member not found` error on panel open (`panel/WorkbenchForm.cs`)**: replaced managed `RegisterNotificationHandler` registration with lightweight focus and timer document-context tracking.
+
 ## v0.1.18-beta
 
 ### Added
@@ -73,7 +85,7 @@ All notable changes to **LCSC Workbench for Altium Designer** are documented her
 - **Short-query responsiveness (`panel_backend.py` / `catalog.py`)**: interrupts superseded SQLite search queries via `db.interrupt()`.
 - **`npnp 3.x` compatibility (`normalize-export.cjs`)**: supports both `npnp 1.2.x` (`__CODE`) and `npnp 3.1.0` exports, verifying LCSC code parameters & footprint links and normalizing `LIBREFERENCE` to `<ref>__<CODE>`.
 - **4pt schematic font bug from `npnp 3.1.0`**: automatically upgrades `SIZE1=4` to Altium's standard `SIZE1=10` in both `normalize-export.cjs` and `merge-libraries.cjs`.
-- **Altium Designer Agile (`26.8.x`) support**: handles `Altium Designer Agile {...}` profile paths and treats `CompileWorkbenchLibrary` as successful when `LCSC.IntLib` is freshly produced even if `DM_Compile` returns `False`.
+- **Altium Designer Agile (`26.x`) support**: handles `Altium Designer Agile {...}` profile paths and treats `CompileWorkbenchLibrary` as successful when `LCSC.IntLib` is freshly produced even if `DM_Compile` returns `False`.
 - **Inductors & non-standard passives**: inductors, electrolytic/tantalum capacitors, arrays, and non-standard chip sizes now fall back cleanly to EasyEDA footprints instead of failing with `No standard PCB model is mapped`.
 - **Stale lock recovery & revision pruning**: `update-intlib.cjs` automatically recovers `worker.lock`/`place.lock` left by dead PIDs and keeps the active + 5 newest revisions under `.intlib-builds` and `PublishedIntLib`.
 - **PowerShell `Restricted` policy**: `update-intlib.cjs` invokes `retarget-junction.ps1` with `-ExecutionPolicy Bypass`.

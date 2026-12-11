@@ -1,10 +1,10 @@
 # LCSC Workbench for Altium Designer
 
-LCSC Workbench is a **free, non-commercial, unofficial open-source** dockable panel for Altium Designer that lets you search the JLCParts / LCSC catalog, inspect specs and 2D/3D previews, and import & place components directly into a local Altium Integrated Library (`LCSC.IntLib`).
+LCSC Workbench is a **free, non-commercial, unofficial open-source** dockable panel for Altium Designer that lets you search the live JLCPCB / LCSC catalog, inspect specs and 2D/3D previews, and import & place components directly into a local Altium Integrated Library (`LCSC.IntLib`).
 
 > **Disclaimer:** This is an independent, non-profit community project. It is **not affiliated with, sponsored by, or endorsed by** Altium Limited, JLCPCB, LCSC, or EasyEDA. All product names and trademarks belong to their respective owners. Release archives contain **no** Altium SDK DLLs, license files, or vendor libraries.
 
-Tested on Windows with **Altium Designer 26.2** and **Altium Designer Agile 26.8**, and with **[ref42/npnp](https://github.com/ref42/npnp/releases) 1.2.x and 3.1.x**.
+Built for Windows with **Altium Designer 26.x (.NET 8 / WebView2)** and **[ref42/npnp](https://github.com/ref42/npnp/releases)**.
 
 ## Screenshots
 
@@ -16,14 +16,26 @@ Tested on Windows with **Altium Designer 26.2** and **Altium Designer Agile 26.8
 
 ![Symbol and 3D PCB cross-probing highlighting Pin 13 VDD with translucent PCB](docs/screenshots/symbol-3d-crossprobe.jpg)
 
+### JLCPCB Design Rules (`.RUL`) & Live Layer Stackup (`.stackup`) Studios
+
+| JLCPCB Design Rules Studio (`PCB Rules`) | JLCPCB Live Layer Stackup Studio (`Stackup`) |
+|---|---|
+| ![JLCPCB Design Rules Studio with 7x7 Clearance Matrix and one-click Apply to Active PCB](docs/screenshots/pcb-rules-studio.png) | ![JLCPCB Live Layer Stackup Studio with L1-L4 copper naming, Plane/Signal toggle, and Apply to Active PCB](docs/screenshots/layer-stackup-studio.png) |
+
+### `LCSC.IntLib` Category Filter, Wildcard Search & Context-Aware PCB Toolbar
+
+![LCSC.IntLib category dropdown, wildcard search, Part Code sorting, and PCB Rules / Stackup toolbar buttons](docs/screenshots/intlib-categories-wildcards.png)
+
 ## Features
 
-- **Live JLCPCB catalog search & dynamic filters:** Queries JLCPCB's live SMT component catalog directly across all **44 categories and 697 subcategories** — zero 500 MB database downloads required. Dynamic subcategory quick filters discover relevant electrical parameters automatically with natural physical unit sorting (`Ω`, `F`, `H`, `V`, `A`), instant facet popups, live **`Apply (N)`** match counts, **In stock only** (default on), **Basic only**, and sorting by **Stock ↓**, **Price ↑**, **Price ↓**, and **Stock ↑**.
+- **Live JLCPCB catalog search, wildcards & dynamic filters:** Queries JLCPCB's live SMT component catalog directly across all **44 categories and 697 subcategories** — zero 500 MB database downloads required. Supports `*` wildcards on MPNs and LCSC `C` codes (`STM32*`, `*ZGT6`, `STM32*ZGT6`, `C73016*`, `*10k*`), dynamic subcategory quick filters with natural physical unit sorting (`Ω`, `F`, `H`, `V`, `A`), instant facet popups, live **`Apply (N)`** match counts, **In stock only** (default on), **Basic only**, and sorting by **Stock ↓/↑**, **Price ↑/↓**, and **Part Code A→Z / Z→A**.
 - **Altium-style 2D CAD preview & Measure Tool (`M`):** High-detail 2D footprint rendering with green courtyard, purple soldermask expansion, color-coded copper pads + drill holes + centered pad pin numbers, yellow silkscreen, magenta 3D body outline, Pin 1 marker, CAD-aligned adaptive grids (`mm` & `mil`), inline scroll-zoom/pan, and a full-size **Measure Tool (`M`)** with magnetic snapping to pad centers, edges, corners, mounting holes, and PCB origin (`D`, `ΔX`, `ΔY`, angle in `mm` / `mil`).
 - **Bidirectional Symbol ↔ 2D & 3D Cross-Probing:** Hover or click any pin on the schematic symbol, any row in the searchable **`Pins (N)`** pinout drawer, or any pad on the 2D or 3D PCB to highlight matching pins and pads simultaneously (including thick vivid 3D neon frames visible right through opaque IC packages, plus automatic sub-part switching on multi-part symbols).
 - **Instant 3D preview with PCB & transparency controls:** Silent background 3D preloading (OBJ & OCCT WASM STEP) with spinner → green checkmark (`✓`) ready indicator on **`3D(3)`**, smooth animated 2D ↔ 3D camera transitions, 1.6 mm 3D PCB substrate with drilled holes, ENIG gold pads & silkscreen, and 3-level **`Comp.(C)`** and **`PCB(P)`** transparency (`100% / 45% / 0%`).
 - **Standardized 2-pin passive symbols & editable designators:** Optional clean Altium-native 2-pin symbols for resistors (`IEC Rectangle` / `IEEE Zigzag`), capacitors, polarized electrolytic capacitors (with automatic geometric polarity detection), inductors, and ferrite beads in `300 mil` or `400 mil` sizes — or keep **Original from LCSC / EasyEDA**. Displays the part's schematic designator (`U?`, `IC?`, `R?`, `C?`, `J?`, etc.) with inline editing before import.
-- **One-click library management & safe editing:** Use **Add to Library**, **Add to Library and Place**, **Place**, **Re-import**, **Remove from Library**, **★ Favorites**, or **Edit Library** to customize `LCSC.SchLib` / `LCSC.PcbLib` with atomic background compilation, font-table merging, and automatic rollback. Supported 8-size chip resistors and MLCCs (`01005`–`2512`) reuse bundled reflow footprints and nominal STEP bodies.
+- **JLCPCB Design Rules Studio (`.RUL`) & Direct PCB Apply:** When a `.PcbDoc` is active, open **PCB Rules** from the toolbar to configure JLCPCB-aligned Electrical (7×7 Clearance Matrix), Routing & Vias, Plane & Mask, and Manufacturing rules by layer count, copper weight, soldermask color, and edge milling — export `.RUL` files/packs or click **Apply to Active PCB** (`Ctrl+Z` undo supported). Ready-to-use presets are also included in [`rules/`](rules/).
+- **JLCPCB Live Layer Stackup Studio (`.stackup`) & Direct PCB Apply:** On any `.PcbDoc` or Layer Stack Manager tab, open **Stackup** to fetch live JLCPCB impedance stackups (4L–16L) or 2L FR-4 templates with copper layers named **`L1, L2, L3...`**, toggle inner layers between `Signal` and `Plane`, export native `.stackup` files, or apply directly to the active PCB (with an automatic safety confirmation before reducing layer count). Ready-to-use presets are also included in [`stackups/`](stackups/).
+- **Direct `.PcbDoc` & `.SchDoc` Placement + One-Click Library Management:** Use **Add to Library**, **Add to Library and Place**, **Place** (works directly on both `.SchDoc` schematics and `.PcbDoc` layouts with fast single-footprint extraction, 3D STEP body, real schematic designator, and clean silkscreen sizing), **Re-import**, **Remove from Library**, **★ Favorites**, category filtering inside **`LCSC.IntLib`**, or **Edit Library** to customize `LCSC.SchLib` / `LCSC.PcbLib` with atomic background compilation, font-table merging, and automatic rollback. Supported 8-size chip resistors and MLCCs (`01005`–`2512`) reuse bundled reflow footprints and nominal STEP bodies.
 - **Adaptive layout, themes & shortcuts:** Side-by-side adaptive product photo and live JLCPCB stock/pricing tiers, resizable CAD preview splitter, pagination pinned cleanly under the parts list, **Dark / Light** themes, and Altium-style keyboard shortcuts.
 
 ### Keyboard Shortcuts
@@ -89,14 +101,12 @@ Additional flags: `-AltiumExe`, `-ExtensionsDir`, `-PythonExe`, `-NodeExe`, `-Li
 
 Use Altium's **Update From PCB Libraries** workflow to push footprint geometry edits to boards that already contain placed components ([Altium guide](https://www.altium.com/documentation/altium-designer/pcb/placing-components/updating-footprints-libraries)).
 
-## Tested Altium Versions
+## Compatibility
 
-| Altium Designer Version | Platform | Status | Notes |
-|---|---|---|---|
-| **26.2.0.7** | .NET 8 + WebView2 | Verified | Primary development target |
-| **Agile 26.8.1.50** | .NET 8 + WebView2 | Verified | Auto-detected profile & `DM_Compile` handling |
-| **Other 26.x** | .NET 8 + WebView2 | Experimental | Supported by installer; feedback welcome |
-| **25.x and older** | .NET Framework | Unsupported | Incompatible SDK runtime; blocked at preflight |
+| Altium Designer Version | Platform | Status |
+|---|---|---|
+| **26.x** (Standard & Agile) | .NET 8 + WebView2 | Supported |
+| **25.x and older** | .NET Framework | Unsupported (incompatible SDK runtime) |
 
 ## Build From Source & Contribute
 

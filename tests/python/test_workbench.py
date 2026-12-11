@@ -13,6 +13,8 @@ import altium  # noqa: E402
 import cad_preview  # noqa: E402
 import catalog  # noqa: E402
 import jlcpcb_live  # noqa: E402
+import jlcpcb_rules  # noqa: E402
+import jlcpcb_stackup  # noqa: E402
 import panel_backend  # noqa: E402
 
 
@@ -225,6 +227,75 @@ class LiveJlcpcbTests(unittest.TestCase):
                 panel_backend._persist_cache_async = orig_persist
                 jlcpcb_live.clear_all_caches()
 
+    def test_wildcard_matching_and_mpn_sort(self):
+        stm = {"code": "C730167", "mpn": "STM32H735ZGT6", "maker": "ST", "package": "LQFP-144",
+               "description": "550MHz ARM Cortex-M7 MCU", "specs": {"CPU Core": "ARM Cortex-M7"}}
+        gd = {"code": "C174274", "mpn": "GD32F450ZGT6", "maker": "GigaDevice", "package": "LQFP-144",
+              "description": "200MHz ARM Cortex-M4 MCU", "specs": {"CPU Core": "ARM Cortex-M4"}}
+        # Trailing * (starts with)
+        self.assertTrue(jlcpcb_live.matches_query(stm, "STM32*"))
+        self.assertFalse(jlcpcb_live.matches_query(gd, "STM32*"))
+        self.assertFalse(jlcpcb_live.matches_query(stm, "ZGT6*"))
+        # Leading * (ends with)
+        self.assertTrue(jlcpcb_live.matches_query(stm, "*ZGT6"))
+        self.assertTrue(jlcpcb_live.matches_query(gd, "*ZGT6"))
+        self.assertFalse(jlcpcb_live.matches_query(stm, "*H735"))
+        # Both *term* (contains)
+        self.assertTrue(jlcpcb_live.matches_query(stm, "*H735*"))
+        self.assertFalse(jlcpcb_live.matches_query(gd, "*H735*"))
+        # Middle * (prefix + suffix)
+        self.assertTrue(jlcpcb_live.matches_query(stm, "STM32*ZGT6"))
+        self.assertFalse(jlcpcb_live.matches_query(gd, "STM32*ZGT6"))
+        # LCSC code wildcard
+        self.assertTrue(jlcpcb_live.matches_query(stm, "C730*"))
+        self.assertTrue(jlcpcb_live.matches_query(stm, "*0167"))
+        # Anchored prefix wildcard must NOT match a different MPN that merely mentions the prefix in description
+        ht = {"code": "C999999", "mpn": "HT24LC64", "maker": "Holtek", "package": "SOP-8",
+              "description": "24LC64 compatible I2C EEPROM", "specs": {"Series": "24LC"}}
+        self.assertFalse(jlcpcb_live.matches_query(ht, "24LC*"))
+        self.assertTrue(jlcpcb_live.matches_query(ht, "*24LC*"))
+        self.assertTrue(jlcpcb_live.matches_query(ht, "24LC"))
+
+        # MPN sort payload mapping
+        asc = jlcpcb_live._build_payload(sort=("mpn", False))
+        desc = jlcpcb_live._build_payload(sort=("mpn", True))
+        self.assertEqual((asc["sortMode"], asc["sortASC"]), ("MODEL_SORT", "ASC"))
+        self.assertEqual((desc["sortMode"], desc["sortASC"]), ("MODEL_SORT", "DESC"))
+
+        rows = [stm, gd]
+        panel_backend._sort_rows(rows, "mpn", False)
+        self.assertEqual([r["mpn"] for r in rows], ["GD32F450ZGT6", "STM32H735ZGT6"])
+        panel_backend._sort_rows(rows, "mpn", True)
+        self.assertEqual([r["mpn"] for r in rows], ["STM32H735ZGT6", "GD32F450ZGT6"])
+
+        # LCSC.IntLib category summary & filtering
+        orig_installed = altium.installed
+        orig_lookup_many = jlcpcb_live.lookup_many
+        orig_persist = panel_backend._persist_cache_async
+        try:
+            altium.installed = lambda: {
+                "C730167": {"name": "STM32H735ZGT6__C730167"},
+                "C23164": {"name": "0603WAF470KT5E__C23164"},
+                "C191859": {"name": "RVT1V101M0607__C191859"},
+            }
+            jlcpcb_live.lookup_many = lambda codes: {
+                "C730167": {**stm, "family": "Embedded Processors & Controllers", "subcategory": "Microcontrollers"},
+                "C23164": {"code": "C23164", "mpn": "0603WAF470KT5E", "family": "Direnç", "subcategory": "Chip Resistor - Surface Mount", "stock": 1000, "specs": {}},
+                "C191859": {"code": "C191859", "mpn": "RVT1V101M0607", "family": "Kondansatör", "subcategory": "Aluminum Electrolytic Capacitors - SMD", "stock": 500, "specs": {}},
+            }
+            panel_backend._persist_cache_async = lambda codes=None: None
+            all_rows, cats = panel_backend.existing_rows()
+            self.assertEqual(len(all_rows), 3)
+            self.assertEqual(len(cats), 3)
+            res_rows, _ = panel_backend.existing_rows("", family="Direnç")
+            self.assertEqual([r["code"] for r in res_rows], ["C23164"])
+            mcu_rows, _ = panel_backend.existing_rows("STM32*", family="Embedded Processors & Controllers", subgroup="Microcontrollers")
+            self.assertEqual([r["code"] for r in mcu_rows], ["C730167"])
+        finally:
+            altium.installed = orig_installed
+            jlcpcb_live.lookup_many = orig_lookup_many
+            panel_backend._persist_cache_async = orig_persist
+
 
 class CadPreviewSanitizerTests(unittest.TestCase):
     def test_accepts_safe_svg_and_rejects_unsafe_svg(self):
@@ -436,6 +507,148 @@ class JunctionRetargetTests(unittest.TestCase):
             self.assertEqual((link / "marker.txt").read_text(encoding="utf-8"), "B")
             self.assertEqual(link.resolve(), dir_b.resolve())
             link.rmdir()
+
+
+class JlcpcbRulesTests(unittest.TestCase):
+    def test_rul_format_matches_altium_pilcrow_cp1252_structure(self):
+        raw = jlcpcb_rules.generate_rul_bytes({"layers": 4, "outerCopper": "1", "innerCopper": "0.5", "precision": "standard"})
+        self.assertTrue(raw.endswith(b"\xb6\r\n"))
+        lines = [line for line in raw.split(b"\r\n") if line]
+        self.assertGreaterEqual(len(lines), 35)
+        kinds = set()
+        for line in lines:
+            self.assertTrue(line.endswith(b"\xb6"))
+            decoded = line[:-1].decode("cp1252")
+            kv = dict(part.split("=", 1) for part in decoded.split("|") if "=" in part)
+            self.assertIn("RULEKIND", kv)
+            self.assertIn("NAME", kv)
+            self.assertEqual(len(kv["UNIQUEID"]), 8)
+            self.assertTrue(kv["UNIQUEID"].isupper() and kv["UNIQUEID"].isalpha())
+            kinds.add(kv["RULEKIND"])
+        for required in (
+            "Clearance", "Width", "RoutingTopology", "RoutingPriority", "RoutingLayers",
+            "RoutingCorners", "RoutingVias", "FanoutControl", "DiffPairsRouting",
+            "PlaneConnect", "PlaneClearance", "PolygonConnect",
+            "SolderMaskExpansion", "PasteMaskExpansion", "MinimumSolderMaskSliver",
+            "FabricationTestpoint", "FabricationTestPointUsage",
+            "AssemblyTestpoint", "AssemblyTestPointUsage",
+            "MinimumAnnularRing", "HoleSize", "LayerPairs", "HoleToHoleClearance",
+            "SilkToSolderMaskClearance", "SilkToSilkClearance",
+            "BoardOutlineClearance", "ShortCircuit", "UnRoutedNet", "NetAntennae",
+            "UnpouredPolygon", "ComponentClearance", "Height",
+        ):
+            self.assertIn(required, kinds)
+
+    def test_layer_split_custom_overrides_and_dfm_warnings(self):
+        text = jlcpcb_rules.generate_rul_text({
+            "layers": 4, "outerCopper": "2", "innerCopper": "0.5",
+            "precision": "standard", "maskColor": "black_white", "edgeType": "vcut", "maskExpansion": 0,
+        })
+        self.assertIn("NAME=JLCPCB_Clearance_Outer|", text)
+        self.assertIn("NAME=JLCPCB_Clearance_Inner|", text)
+        self.assertIn("TOPLAYER_MINWIDTH=5.9055mil", text)
+        self.assertIn("MIDLAYER1_MINWIDTH=3.5433mil", text)
+        self.assertIn("NAME=JLCPCB_BoardOutline|", text)
+        self.assertIn("GAP=15.748mil", text)
+        self.assertIn("EXPANSION=0mil", text)
+        self.assertIn("MINSOLDERMASKWIDTH=7.874mil", text)
+
+        bw = jlcpcb_rules.generate_rul_text({"layers": 2, "outerCopper": "1", "maskColor": "black_white"})
+        self.assertIn("MINSOLDERMASKWIDTH=5.1181mil", bw)
+
+        # Custom overrides & DFM warning detection
+        custom_preview = jlcpcb_rules.preview_rules(
+            {"layers": 2, "outerCopper": "1", "precision": "recommended"},
+            {"outerMinWidthMm": 0.08, "powerMinWidthMm": 0.6, "cornerStyle": "Rounded", "includeFanoutRules": False},
+        )
+        self.assertTrue(custom_preview["hasCustom"])
+        self.assertTrue(custom_preview["filename"].endswith("_Custom.RUL"))
+        self.assertTrue(any(w["key"] == "outerMinWidthMm" for w in custom_preview["warnings"]))
+        custom_rul = jlcpcb_rules.generate_rul_text(
+            {"layers": 2, "outerCopper": "1", "precision": "recommended"},
+            {"outerMinWidthMm": 0.08, "powerMinWidthMm": 0.6, "cornerStyle": "Rounded", "includeFanoutRules": False},
+        )
+        self.assertIn("CORNERSTYLE=Rounded", custom_rul)
+        self.assertNotIn("RULEKIND=FanoutControl", custom_rul)
+
+    def test_backend_rules_preview_export_and_preset_pack(self):
+        preview = panel_backend.handle("rules", {"mode": "preview", "options": {"layers": 2, "outerCopper": "1"}}, lambda *_: None)
+        self.assertEqual(preview["filename"], "JLCPCB_2L_1oz_Recommended.RUL")
+        self.assertGreaterEqual(preview["ruleCount"], 35)
+        self.assertIn("values", preview)
+        self.assertIn("limits", preview)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            single = panel_backend.handle(
+                "settings",
+                {
+                    "rulesAction": "export",
+                    "path": tmp,
+                    "options": {"layers": 4, "outerCopper": "1", "precision": "standard"},
+                    "overrides": {"boardOutlineMm": 0.30},
+                },
+                lambda *_: None,
+            )
+            self.assertTrue(Path(single["path"]).is_file())
+            self.assertEqual(single["filename"], "JLCPCB_4L_1oz_StandardMin_Custom.RUL")
+            self.assertIn("GAP=11.811mil", Path(single["path"]).read_bytes().decode("cp1252"))
+
+            pack_dir = Path(tmp) / "pack"
+            pack = panel_backend.handle("rules", {"mode": "exportPack", "path": str(pack_dir)}, lambda *_: None)
+            self.assertEqual(pack["count"], len(jlcpcb_rules.STANDARD_PRESETS))
+            self.assertEqual(len(list(pack_dir.glob("*.RUL"))), len(jlcpcb_rules.STANDARD_PRESETS))
+
+
+class JlcpcbStackupTests(unittest.TestCase):
+    def test_stackup_names_copper_layers_L1_to_LN_and_merges_prepregs(self):
+        # Verify consecutive prepreg merging produces exact summed thickness and weighted Dk
+        merged = jlcpcb_stackup._merge_consecutive_dielectrics([
+            {"kind": "copper", "thicknessMm": 0.035},
+            {"kind": "prepreg", "material": "1080*1", "thicknessMm": 0.0764, "dk": 3.91},
+            {"kind": "prepreg", "material": "1080*1", "thicknessMm": 0.0764, "dk": 3.91},
+            {"kind": "copper", "thicknessMm": 0.0152},
+        ])
+        self.assertEqual(len(merged), 3)
+        self.assertEqual(merged[1]["material"], "2x 1080")
+        self.assertAlmostEqual(merged[1]["thicknessMm"], 0.1528, places=4)
+        self.assertAlmostEqual(merged[1]["dk"], 3.91, places=2)
+
+        # Offline deterministic test (mock fetch_templates -> fallback)
+        orig_fetch = jlcpcb_stackup.fetch_templates
+        try:
+            jlcpcb_stackup.fetch_templates = lambda opts=None: jlcpcb_stackup._FALLBACK_TEMPLATES[(4, 1.6, "1", "0.5")]
+            text = jlcpcb_stackup.generate_stackup_text(
+                {"layers": 4, "boardThickness": 1.6, "outerCopper": "1", "innerCopper": "0.5", "templateCode": "JLC04161H-7628"},
+                layer_roles={"L2": "INTERNAL_PLANE", "L3": "SIGNAL"},
+            )
+            self.assertTrue(text.startswith("|STACKUPVERSION=1|"))
+            self.assertIn("DISPLAYUNIT=0", text)
+            for name in ("L1", "L2", "L3", "L4"):
+                self.assertIn(f"NAME={name}|", text)
+            self.assertIn("TYPE=INTERNAL_PLANE|", text)
+            self.assertIn("TYPE=SIGNAL|", text)
+            self.assertIn("DIELMATERIAL=7628*1", text)
+            self.assertIn("DIELHEIGHT=0.2104mm", text)
+            self.assertIn("DIELHEIGHT=1.065mm", text)
+            self.assertIn("NAME=Mechanical 1|", text)
+            self.assertIn("NAME=Mechanical 32|", text)
+
+            with tempfile.TemporaryDirectory() as tmp:
+                res = panel_backend.handle(
+                    "settings",
+                    {
+                        "stackupAction": "export",
+                        "path": tmp,
+                        "options": {"layers": 4, "boardThickness": 1.6, "outerCopper": "1", "innerCopper": "0.5", "templateCode": "JLC04161H-7628"},
+                        "layerRoles": {"L2": "SIGNAL", "L3": "INTERNAL_PLANE"},
+                    },
+                    lambda *_: None,
+                )
+                self.assertTrue(Path(res["path"]).is_file())
+                self.assertTrue(res["filename"].endswith(".stackup"))
+                self.assertEqual(res["layerCount"], 4)
+        finally:
+            jlcpcb_stackup.fetch_templates = orig_fetch
 
 
 if __name__ == "__main__":

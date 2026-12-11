@@ -15,7 +15,7 @@ internal sealed class WorkbenchForm : ServerPanelForm
     private const string Origin = "https://workbench.local";
     private static readonly string Folder = Path.GetDirectoryName(typeof(WorkbenchForm).Assembly.Location)!;
     private static readonly HashSet<string> Actions = [
-        "summary", "settings", "installed", "keys", "search", "facet", "live", "photos", "model3d", "add", "place", "remove", "refresh"
+        "summary", "settings", "installed", "keys", "search", "facet", "live", "photos", "model3d", "add", "place", "remove", "refresh", "rules", "stackup"
     ];
     private readonly WebView2 browser = new() { Dock = DockStyle.Fill };
     private readonly Label status = new() {
@@ -25,6 +25,10 @@ internal sealed class WorkbenchForm : ServerPanelForm
     private static readonly object LogGate = new();
     private Process? backend;
     private bool initialized;
+    private readonly System.Windows.Forms.Timer docContextTimer = new() { Interval = 1200 };
+    private bool? lastPcbActive;
+    private bool? lastStackupActive;
+    private string? lastPcbFolder;
 
     public WorkbenchForm()
     {
@@ -33,8 +37,25 @@ internal sealed class WorkbenchForm : ServerPanelForm
         browser.Visible = false;
         Controls.Add(browser);
         Controls.Add(status);
-        VisibleChanged += (_, _) => { if (Visible) Initialize(); };
-        Disposed += (_, _) => StopBackend();
+        VisibleChanged += (_, _) => {
+            if (Visible)
+            {
+                Initialize();
+                docContextTimer.Start();
+                PushDocumentContext(force: false);
+            }
+            else
+            {
+                docContextTimer.Stop();
+            }
+        };
+        Enter += (_, _) => PushDocumentContext(force: false);
+        docContextTimer.Tick += (_, _) => PushDocumentContext(force: false);
+        Disposed += (_, _) => {
+            docContextTimer.Stop();
+            docContextTimer.Dispose();
+            StopBackend();
+        };
     }
 
     public async void Initialize()
@@ -64,6 +85,11 @@ internal sealed class WorkbenchForm : ServerPanelForm
             web.Navigate(Origin + "/index.html");
             status.Visible = false;
             browser.Visible = true;
+            lastPcbActive = null;
+            lastStackupActive = null;
+            lastPcbFolder = null;
+            docContextTimer.Start();
+            PushDocumentContext(force: false);
         }
         catch (Exception error)
         {
@@ -79,7 +105,7 @@ internal sealed class WorkbenchForm : ServerPanelForm
     private static void OpenExternal(string address)
     {
         if (Uri.TryCreate(address, UriKind.Absolute, out var uri) && uri.Scheme == "https" &&
-            uri.Host is "www.lcsc.com" or "assets.lcsc.com" or "assets.szlcsc.com" or "wmsc.lcsc.com")
+            uri.Host is "www.lcsc.com" or "assets.lcsc.com" or "assets.szlcsc.com" or "wmsc.lcsc.com" or "jlcpcb.com")
             Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
     }
 
@@ -93,6 +119,69 @@ internal sealed class WorkbenchForm : ServerPanelForm
             var envelope = doc.RootElement;
             id = envelope.GetProperty("id").GetInt32();
             var action = envelope.GetProperty("action").GetString() ?? "";
+            if (action == "documentContext")
+            {
+                var (pcbActive, stackupActive, pcbFolder) = ReadDocumentContext();
+                lastPcbActive = pcbActive;
+                lastStackupActive = stackupActive;
+                lastPcbFolder = pcbFolder;
+                browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new {
+                    id, result = new { pcbActive, stackupActive, pcbFolder }
+                }));
+                return;
+            }
+            if (action == "pcbStackupInfo")
+            {
+                var info = PcbStackupApplier.GetActiveBoardInfo();
+                browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new {
+                    id,
+                    result = new {
+                        available = info.Available,
+                        boardName = info.BoardName,
+                        boardPath = info.BoardPath,
+                        currentLayers = info.CurrentLayers,
+                    }
+                }));
+                return;
+            }
+            if (action == "applyPcbStackup")
+            {
+                var data = envelope.GetProperty("data");
+                var text = data.TryGetProperty("stackupText", out var txtProp) ? (txtProp.GetString() ?? "") : "";
+                var targetLayers = data.TryGetProperty("targetLayers", out var lProp) && lProp.TryGetInt32(out var tl) ? tl : 0;
+                var layerSpecs = data.TryGetProperty("layerSpecs", out var specsProp) ? specsProp : default;
+                var confirmed = data.TryGetProperty("confirmed", out var cProp) && cProp.ValueKind == JsonValueKind.True;
+                var res = PcbStackupApplier.Apply(text, targetLayers, layerSpecs, confirmed);
+                browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new {
+                    id,
+                    result = new {
+                        applied = res.Applied,
+                        needsConfirm = res.NeedsConfirm,
+                        boardName = res.BoardName,
+                        currentLayers = res.CurrentLayers,
+                        targetLayers = res.TargetLayers,
+                        message = res.Message,
+                    }
+                }));
+                return;
+            }
+            if (action == "applyPcbRules")
+            {
+                var data = envelope.GetProperty("data");
+                var options = data.TryGetProperty("options", out var optProp) ? optProp : default;
+                var values = data.TryGetProperty("values", out var valProp) ? valProp : default;
+                var replaceAll = data.TryGetProperty("replaceAll", out var repProp) && repProp.ValueKind == JsonValueKind.True;
+                var applied = PcbRuleApplier.Apply(options, values, replaceAll);
+                browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new {
+                    id,
+                    result = new {
+                        boardName = applied.BoardName,
+                        appliedCount = applied.AppliedCount,
+                        removedCount = applied.RemovedCount,
+                    }
+                }));
+                return;
+            }
             if (action == "openLibraryProject")
             {
                 OpenLibraryProject();
@@ -125,6 +214,27 @@ internal sealed class WorkbenchForm : ServerPanelForm
                 browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { id, result }));
                 return;
             }
+            if (action == "saveFile")
+            {
+                var data = envelope.GetProperty("data");
+                var initialDir = data.TryGetProperty("directory", out var dirProp) ? dirProp.GetString() : null;
+                var fileName = data.TryGetProperty("fileName", out var nameProp) ? nameProp.GetString() : "JLCPCB.RUL";
+                var title = data.TryGetProperty("title", out var titleProp) ? titleProp.GetString() : null;
+                var filter = data.TryGetProperty("filter", out var filterProp) ? filterProp.GetString() : null;
+                var defaultExt = data.TryGetProperty("defaultExt", out var extProp) ? extProp.GetString() : null;
+                using var saver = new SaveFileDialog {
+                    Title = string.IsNullOrWhiteSpace(title) ? "Save Altium Design Rules (.RUL)" : title,
+                    Filter = string.IsNullOrWhiteSpace(filter) ? "Altium Design Rules (*.RUL)|*.RUL|All files (*.*)|*.*" : filter,
+                    DefaultExt = string.IsNullOrWhiteSpace(defaultExt) ? "RUL" : defaultExt,
+                    AddExtension = true,
+                    OverwritePrompt = true,
+                    FileName = string.IsNullOrWhiteSpace(fileName) ? "JLCPCB.RUL" : fileName,
+                    InitialDirectory = !string.IsNullOrWhiteSpace(initialDir) && Directory.Exists(initialDir) ? initialDir : ""
+                };
+                var result = saver.ShowDialog(this) == DialogResult.OK ? saver.FileName : null;
+                browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { id, result }));
+                return;
+            }
             if (!Actions.Contains(action))
                 throw new InvalidOperationException("Unknown panel action.");
             EnsureBackend();
@@ -135,6 +245,93 @@ internal sealed class WorkbenchForm : ServerPanelForm
         {
             browser.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { id, error = error.Message }));
         }
+    }
+
+    private static (bool PcbActive, bool StackupActive, string PcbFolder) ClassifyDocument(
+        string? kind, string? fileName, IServerDocument? serverDoc = null)
+    {
+        var k = (kind ?? "").Trim();
+        var rawPath = (fileName ?? "").Trim();
+        var cleanPath = rawPath;
+        var bracket = cleanPath.IndexOf('[');
+        if (bracket > 0) cleanPath = cleanPath[..bracket].Trim();
+
+        if (string.Equals(k, "SCH", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(k, "SCHLIB", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(k, "PCBLIB", StringComparison.OrdinalIgnoreCase) ||
+            cleanPath.EndsWith(".PcbLib", StringComparison.OrdinalIgnoreCase))
+            return (false, false, "");
+
+        var isStackup = k.StartsWith("Lsm", StringComparison.OrdinalIgnoreCase) ||
+                        k.Contains("STACK", StringComparison.OrdinalIgnoreCase) ||
+                        cleanPath.EndsWith(".pcbstackup", StringComparison.OrdinalIgnoreCase) ||
+                        cleanPath.EndsWith(".stackup", StringComparison.OrdinalIgnoreCase) ||
+                        cleanPath.EndsWith(".stackupx", StringComparison.OrdinalIgnoreCase) ||
+                        (rawPath.Contains(".PcbDoc", StringComparison.OrdinalIgnoreCase) &&
+                         rawPath.Contains('['));
+        var isPcb = !isStackup && (
+            string.Equals(k, "PCB", StringComparison.OrdinalIgnoreCase) ||
+            cleanPath.EndsWith(".PcbDoc", StringComparison.OrdinalIgnoreCase));
+
+        var folder = "";
+        if (isStackup && serverDoc is PCB.ILayerStackServerDocumentHelper helper)
+        {
+            try
+            {
+                if (helper.Internal_GetBoard() is PCB.IPCB_Board parentBoard)
+                {
+                    var parentPath = parentBoard.GetState_FileName() ?? "";
+                    if (Path.IsPathRooted(parentPath))
+                        folder = Path.GetDirectoryName(parentPath) ?? "";
+                }
+            }
+            catch { }
+        }
+        if (folder.Length == 0 && (isPcb || isStackup) && Path.IsPathRooted(cleanPath))
+            folder = Path.GetDirectoryName(cleanPath) ?? "";
+
+        return (isPcb, isPcb || isStackup, folder);
+    }
+
+    private static (bool PcbActive, bool StackupActive, string PcbFolder) ReadDocumentContext()
+    {
+        try
+        {
+            var client = DXP.GlobalVars.Client;
+            if (client?.GetCurrentView() is IServerDocumentView view &&
+                view.GetOwnerDocument() is IServerDocument serverDoc)
+            {
+                return ClassifyDocument(serverDoc.GetKind(), serverDoc.GetFileName(), serverDoc);
+            }
+            if (client?.GetDXPWorkspace() is IWorkspace workspace &&
+                workspace.DM_FocusedDocument() is IDocument focused)
+            {
+                return ClassifyDocument(focused.DM_DocumentKind(), focused.DM_FullPath());
+            }
+        }
+        catch
+        {
+            // Ignore transient Altium COM state errors while switching tabs.
+        }
+        return (false, false, "");
+    }
+
+    private void PushDocumentContext(bool force)
+    {
+        if (IsDisposed || !Visible || browser.CoreWebView2 is not { } web) return;
+        var (pcbActive, stackupActive, pcbFolder) = ReadDocumentContext();
+        if (!force && lastPcbActive == pcbActive && lastStackupActive == stackupActive &&
+            string.Equals(lastPcbFolder, pcbFolder, StringComparison.OrdinalIgnoreCase))
+            return;
+        lastPcbActive = pcbActive;
+        lastStackupActive = stackupActive;
+        lastPcbFolder = pcbFolder;
+        web.PostWebMessageAsJson(JsonSerializer.Serialize(new {
+            @event = "documentContext",
+            pcbActive,
+            stackupActive,
+            pcbFolder
+        }));
     }
 
     private static void OpenLibraryProject()

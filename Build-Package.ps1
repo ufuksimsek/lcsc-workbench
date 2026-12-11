@@ -22,7 +22,7 @@ if (!$AltiumSystemDir) {
     if (!$AltiumSystemDir) { $AltiumSystemDir = Join-Path $env:ProgramFiles 'Altium\AD26\System' }
 }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
-$version = '0.1.18-beta'
+$version = '0.1.19-beta'
 $package = Join-Path $OutputDirectory "LCSC-Workbench-v$version"
 $archive = "$package.zip"
 $setupExe = "$package-Setup.exe"
